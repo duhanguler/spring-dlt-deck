@@ -9,14 +9,17 @@ import io.github.duhanguler.dltdeck.core.policy.BlastRadiusGuard;
 import io.github.duhanguler.dltdeck.core.policy.MakerCheckerPolicy;
 import io.github.duhanguler.dltdeck.core.policy.ReplayHeaderSanitizer;
 import io.github.duhanguler.dltdeck.core.spi.AuditLedgerRepository;
+import io.github.duhanguler.dltdeck.core.spi.BlastRadiusCoordinator;
 import io.github.duhanguler.dltdeck.core.spi.DltDryRunHandler;
 import io.github.duhanguler.dltdeck.core.spi.DltMessageRepository;
+import io.github.duhanguler.dltdeck.core.spi.IdempotencyKeyStore;
 import io.github.duhanguler.dltdeck.core.spi.ReplayPlanRepository;
 import io.github.duhanguler.dltdeck.core.spi.ReplayRateLimitCoordinator;
 import io.github.duhanguler.dltdeck.core.spi.StripeLeaseStore;
 import io.github.duhanguler.dltdeck.starter.config.DltDeckProperties;
 import io.github.duhanguler.dltdeck.starter.kafka.DltBatchIngestionEngine;
 import io.github.duhanguler.dltdeck.starter.kafka.DltDeckIdempotentReplayFilter;
+import io.github.duhanguler.dltdeck.starter.kafka.DltDeckKafkaPropertiesResolver;
 import io.github.duhanguler.dltdeck.starter.kafka.KeyStripedReplayExecutor;
 import io.github.duhanguler.dltdeck.starter.kafka.SafeSpringHeaderExtractor;
 import io.github.duhanguler.dltdeck.starter.kafka.TargetTopicValidator;
@@ -24,13 +27,9 @@ import io.github.duhanguler.dltdeck.starter.kafka.TieredDryRunService;
 import io.github.duhanguler.dltdeck.starter.service.DltDeckControlPlaneService;
 import jakarta.validation.Validator;
 import java.time.Clock;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.admin.AdminClient;
-import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -56,27 +55,32 @@ import tools.jackson.databind.json.JsonMapper;
 @ConditionalOnBean({DltMessageRepository.class, ReplayPlanRepository.class, StripeLeaseStore.class, AuditLedgerRepository.class})
 public class DltDeckKafkaAutoConfiguration {
 
+    @Bean
+    @ConditionalOnMissingBean(BlastRadiusCoordinator.class)
+    public BlastRadiusCoordinator dltDeckInMemoryBlastRadiusCoordinator(
+            @Qualifier("dltDeckInternal") Clock clock, DltDeckProperties properties) {
+        var r = properties.getReplay();
+        return new BlastRadiusGuard(
+                clock,
+                r.getBlastRadiusWindowSize(),
+                r.getBlastRadiusMaxReDltRatio(),
+                r.getBlastRadiusRetentionWindow());
+    }
+
     @Bean(name = "dltDeckInternalAdminClient", destroyMethod = "close")
     @Qualifier("dltDeckInternal")
     @ConditionalOnMissingBean(name = "dltDeckInternalAdminClient")
-    public AdminClient dltDeckInternalAdminClient(Environment env) {
-        Map<String, Object> props = baseKafkaProps(env);
-        props.put(CommonClientConfigs.CLIENT_ID_CONFIG, "spring-dlt-deck-admin");
+    public AdminClient dltDeckInternalAdminClient(Environment env, DltDeckProperties properties) {
+        Map<String, Object> props = DltDeckKafkaPropertiesResolver.buildAdminProps(env, properties);
         return AdminClient.create(props);
     }
 
     @Bean(name = "dltDeckInternalProducerFactory")
     @Qualifier("dltDeckInternal")
     @ConditionalOnMissingBean(name = "dltDeckInternalProducerFactory")
-    public ProducerFactory<byte[], byte[]> dltDeckInternalProducerFactory(Environment env) {
-        Map<String, Object> props = baseKafkaProps(env);
-        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class);
-        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class);
-        props.put(ProducerConfig.ACKS_CONFIG, "all");
-        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
-        props.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
-        props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5);
-        props.put(ProducerConfig.CLIENT_ID_CONFIG, "spring-dlt-deck-replay-producer");
+    public ProducerFactory<byte[], byte[]> dltDeckInternalProducerFactory(
+            Environment env, DltDeckProperties properties) {
+        Map<String, Object> props = DltDeckKafkaPropertiesResolver.buildProducerProps(env, properties);
         return new DefaultKafkaProducerFactory<>(props);
     }
 
@@ -113,10 +117,10 @@ public class DltDeckKafkaAutoConfiguration {
             DltMessageRepository messageRepository,
             ReplayPlanRepository planRepository,
             StripeLeaseStore stripeLeaseStore,
-            BlastRadiusGuard blastRadiusGuard,
+            BlastRadiusCoordinator blastRadiusCoordinator,
             @Qualifier("dltDeckInternal") Clock clock) {
         return new DltBatchIngestionEngine(
-                baseKafkaProps(env),
+                DltDeckKafkaPropertiesResolver.buildConsumerProps(env, properties),
                 adminClient,
                 properties,
                 headerExtractor,
@@ -125,7 +129,7 @@ public class DltDeckKafkaAutoConfiguration {
                 messageRepository,
                 planRepository,
                 stripeLeaseStore,
-                blastRadiusGuard,
+                blastRadiusCoordinator,
                 clock);
     }
 
@@ -142,7 +146,7 @@ public class DltDeckKafkaAutoConfiguration {
             JsonPayloadPatcher payloadPatcher,
             ReplayHeaderSanitizer headerSanitizer,
             MakerCheckerPolicy makerCheckerPolicy,
-            BlastRadiusGuard blastRadiusGuard,
+            BlastRadiusCoordinator blastRadiusCoordinator,
             AuditHashChain auditHashChain,
             DltDeckProperties properties,
             @Qualifier("dltDeckInternal") Clock clock) {
@@ -157,7 +161,7 @@ public class DltDeckKafkaAutoConfiguration {
                 payloadPatcher,
                 headerSanitizer,
                 makerCheckerPolicy,
-                blastRadiusGuard,
+                blastRadiusCoordinator,
                 auditHashChain,
                 properties,
                 clock);
@@ -190,8 +194,12 @@ public class DltDeckKafkaAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public DltDeckIdempotentReplayFilter dltDeckIdempotentReplayFilter() {
-        return new DltDeckIdempotentReplayFilter();
+    public DltDeckIdempotentReplayFilter dltDeckIdempotentReplayFilter(
+            ObjectProvider<IdempotencyKeyStore> keyStoreProvider) {
+        IdempotencyKeyStore store = keyStoreProvider.getIfAvailable();
+        return store != null
+                ? new DltDeckIdempotentReplayFilter(store)
+                : new DltDeckIdempotentReplayFilter();
     }
 
     @Bean
@@ -199,7 +207,9 @@ public class DltDeckKafkaAutoConfiguration {
     public DltDeckControlPlaneService dltDeckControlPlaneService(
             DltMessageRepository messageRepository,
             ReplayPlanRepository planRepository,
+            StripeLeaseStore stripeLeaseStore,
             AuditLedgerRepository auditRepository,
+            BlastRadiusCoordinator blastRadiusCoordinator,
             DltBatchIngestionEngine ingestionEngine,
             KeyStripedReplayExecutor replayExecutor,
             TieredDryRunService dryRunService,
@@ -214,7 +224,9 @@ public class DltDeckKafkaAutoConfiguration {
         return new DltDeckControlPlaneService(
                 messageRepository,
                 planRepository,
+                stripeLeaseStore,
                 auditRepository,
+                blastRadiusCoordinator,
                 ingestionEngine,
                 replayExecutor,
                 dryRunService,
@@ -226,21 +238,5 @@ public class DltDeckKafkaAutoConfiguration {
                 properties,
                 jsonMapper,
                 clock);
-    }
-
-    private static Map<String, Object> baseKafkaProps(Environment env) {
-        Map<String, Object> props = new LinkedHashMap<>();
-        String bootstrap = env.getProperty(
-                "dlt.deck.kafka.bootstrap-servers",
-                env.getProperty("spring.kafka.bootstrap-servers", "localhost:9092"));
-        props.put(CommonClientConfigs.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
-        String securityProtocol = env.getProperty("dlt.deck.kafka.security-protocol");
-        if (securityProtocol == null || securityProtocol.isBlank()) {
-            securityProtocol = env.getProperty("spring.kafka.security.protocol");
-        }
-        if (securityProtocol != null && !securityProtocol.isBlank()) {
-            props.put(CommonClientConfigs.SECURITY_PROTOCOL_CONFIG, securityProtocol);
-        }
-        return props;
     }
 }

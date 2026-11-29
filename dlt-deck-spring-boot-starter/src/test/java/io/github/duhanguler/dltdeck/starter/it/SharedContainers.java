@@ -50,7 +50,9 @@ public final class SharedContainers {
 
     public static void truncateDltDeckTables(JdbcTemplate jdbc) {
         jdbc.execute("""
-                TRUNCATE TABLE dlt_deck_plan_stripes,
+                TRUNCATE TABLE dlt_deck_blast_radius_events,
+                               dlt_deck_idempotency_keys,
+                               dlt_deck_plan_stripes,
                                dlt_deck_replay_plans,
                                dlt_deck_payloads,
                                dlt_deck_messages,

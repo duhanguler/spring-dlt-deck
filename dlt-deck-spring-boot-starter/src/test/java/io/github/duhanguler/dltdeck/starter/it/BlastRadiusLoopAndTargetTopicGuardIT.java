@@ -117,7 +117,7 @@ class BlastRadiusLoopAndTargetTopicGuardIT {
                     validator, new JsonPayloadPatcher(mapper, 1_048_576, 32), new ReplayHeaderSanitizer(clock),
                     new MakerCheckerPolicy(), blastGuard, new AuditHashChain(), props, clock);
             var service = new DltDeckControlPlaneService(
-                    msgRepo, planRepo, auditRepo, engine, executor,
+                    msgRepo, planRepo, stripeStore, auditRepo, blastGuard, engine, executor,
                     new TieredDryRunService(msgRepo, new JsonPayloadPatcher(mapper, 1_048_576, 32),
                             new DefaultPayloadCodec(mapper), mapper, null, List.of(), validator, new ReplayHeaderSanitizer(clock), kafkaTemplate),
                     validator, new DefaultPayloadCodec(mapper), new PiiRedactor(),

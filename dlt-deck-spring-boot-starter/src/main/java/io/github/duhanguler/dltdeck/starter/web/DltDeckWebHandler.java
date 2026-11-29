@@ -7,6 +7,8 @@ import io.github.duhanguler.dltdeck.core.exception.PlanConflictException;
 import io.github.duhanguler.dltdeck.core.exception.RateLimitExceededException;
 import io.github.duhanguler.dltdeck.core.exception.ValidationDomainException;
 import io.github.duhanguler.dltdeck.core.model.DryRunTier;
+import io.github.duhanguler.dltdeck.core.model.FailureCategory;
+import io.github.duhanguler.dltdeck.core.model.MessageSearchCriteria;
 import io.github.duhanguler.dltdeck.core.model.MessageStatus;
 import io.github.duhanguler.dltdeck.core.model.ReplayOrderingMode;
 import io.github.duhanguler.dltdeck.starter.config.DltDeckProperties;
@@ -16,6 +18,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.Locale;
 import java.util.UUID;
 import org.jspecify.annotations.Nullable;
@@ -41,13 +45,23 @@ public final class DltDeckWebHandler {
     private final DltDeckControlPlaneService service;
     private final DltDeckProperties properties;
     private final JsonMapper privateJsonMapper;
+    private final DltDeckSseBroadcaster sseBroadcaster;
     private final String uiHtmlTemplate;
 
     public DltDeckWebHandler(
             DltDeckControlPlaneService service, DltDeckProperties properties, JsonMapper privateJsonMapper) {
+        this(service, properties, privateJsonMapper, new DltDeckSseBroadcaster(service, properties, privateJsonMapper));
+    }
+
+    public DltDeckWebHandler(
+            DltDeckControlPlaneService service,
+            DltDeckProperties properties,
+            JsonMapper privateJsonMapper,
+            DltDeckSseBroadcaster sseBroadcaster) {
         this.service = service;
         this.properties = properties;
         this.privateJsonMapper = privateJsonMapper;
+        this.sseBroadcaster = sseBroadcaster;
         this.uiHtmlTemplate = loadUiTemplate();
     }
 
@@ -81,20 +95,36 @@ public final class DltDeckWebHandler {
 
     public ServerResponse listMessages(ServerRequest request) {
         return guarded(request, () -> {
-            String topic = request.param("dltTopic").orElse(null);
-            String fp = request.param("fingerprint").orElse(null);
-            String statusRaw = request.param("status").orElse(null);
-            MessageStatus status = null;
-            if (statusRaw != null && !statusRaw.isBlank()) {
-                try {
-                    status = MessageStatus.valueOf(statusRaw.trim().toUpperCase(Locale.ROOT));
-                } catch (IllegalArgumentException ex) {
-                    throw new ValidationDomainException("INVALID_STATUS", "Unknown message status: " + statusRaw);
-                }
+            String topic = blankToNull(request.param("dltTopic").orElse(null));
+            String fp = blankToNull(request.param("fingerprint").orElse(null));
+            MessageStatus status = parseEnumParam(request, "status", MessageStatus.class, "INVALID_STATUS");
+            FailureCategory failureCategory =
+                    parseEnumParam(request, "failureCategory", FailureCategory.class, "INVALID_FAILURE_CATEGORY");
+            String keyFingerprint = blankToNull(request.param("keyFingerprint").orElse(null));
+            if (keyFingerprint == null) {
+                String rawKey = blankToNull(request.param("messageKey").orElse(null));
+                keyFingerprint = MessageSearchCriteria.hashKeyForLookup(rawKey);
             }
-            String cursor = request.param("cursor").orElse(null);
+            String consumerGroup = blankToNull(request.param("originalConsumerGroup").orElse(null));
+            Long minOffset = parseLongParam(request, "minOffset");
+            Long maxOffset = parseLongParam(request, "maxOffset");
+            Instant ingestedFrom = parseInstantParam(request, "ingestedFrom");
+            Instant ingestedTo = parseInstantParam(request, "ingestedTo");
+            String cursor = blankToNull(request.param("cursor").orElse(null));
             int limit = parseIntParam(request, "limit", 50);
-            return jsonOk(service.listMessages(topic, fp, status, cursor, limit));
+
+            MessageSearchCriteria criteria = new MessageSearchCriteria(
+                    topic,
+                    fp,
+                    status,
+                    failureCategory,
+                    keyFingerprint,
+                    consumerGroup,
+                    minOffset,
+                    maxOffset,
+                    ingestedFrom,
+                    ingestedTo);
+            return jsonOk(service.searchMessages(criteria, cursor, limit));
         });
     }
 
@@ -184,7 +214,10 @@ public final class DltDeckWebHandler {
                     body.orderingMode(),
                     body.payloadPatchJson(),
                     body.rateLimitPerSec(),
-                    body.maxRecords()));
+                    body.maxRecords(),
+                    body.targetMessageId(),
+                    body.messageKeyFilter(),
+                    body.keyFingerprintFilter()));
             return jsonStatus(HttpStatus.CREATED, plan);
         });
     }
@@ -206,6 +239,32 @@ public final class DltDeckWebHandler {
         });
     }
 
+    public ServerResponse pausePlan(ServerRequest request) {
+        return guarded(request, () -> {
+            UUID id = parseUuidPath(request, "id");
+            ReasonBody body = readOptionalJsonBody(request, ReasonBody.class, new ReasonBody("Paused by operator"));
+            return jsonOk(service.pauseReplayPlan(id, body.reason() == null ? "Paused by operator" : body.reason()));
+        });
+    }
+
+    public ServerResponse resumePlan(ServerRequest request) {
+        return guarded(request, () -> {
+            UUID id = parseUuidPath(request, "id");
+            ResumePlanBody body =
+                    readOptionalJsonBody(request, ResumePlanBody.class, new ResumePlanBody(null, null, true));
+            boolean async = body.executeAsync() == null || body.executeAsync();
+            return jsonOk(service.resumeReplayPlan(id, body.expectedSpecHash(), body.justification(), async));
+        });
+    }
+
+    public ServerResponse cancelPlan(ServerRequest request) {
+        return guarded(request, () -> {
+            UUID id = parseUuidPath(request, "id");
+            ReasonBody body = readOptionalJsonBody(request, ReasonBody.class, new ReasonBody("Cancelled by operator"));
+            return jsonOk(service.cancelReplayPlan(id, body.reason() == null ? "Cancelled by operator" : body.reason()));
+        });
+    }
+
     public ServerResponse listAudit(ServerRequest request) {
         return guarded(request, () -> jsonOk(service.listAuditEntries(parseIntParam(request, "limit", 100))));
     }
@@ -215,15 +274,14 @@ public final class DltDeckWebHandler {
     }
 
     public ServerResponse sseStream(ServerRequest request) {
-        return ServerResponse.sse(sse -> {
-            try {
-                String payload = privateJsonMapper.writeValueAsString(service.overview());
-                sse.event("overview").data(payload);
-                sse.complete();
-            } catch (Exception ex) {
-                sse.error(ex);
-            }
-        });
+        if (!sseBroadcaster.tryReserveSlot()) {
+            return problem(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "SSE_CAPACITY_EXCEEDED",
+                    "Maximum concurrent SSE client limit reached (" + properties.getUi().getMaxSseClients() + ")",
+                    request);
+        }
+        return sseBroadcaster.openStream();
     }
 
     private ServerResponse guarded(ServerRequest request, ResponseSupplier supplier) {
@@ -331,6 +389,48 @@ public final class DltDeckWebHandler {
                 .orElse(defaultValue);
     }
 
+    private static @Nullable Long parseLongParam(ServerRequest request, String name) {
+        String raw = blankToNull(request.param(name).orElse(null));
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ex) {
+            throw new ValidationDomainException("INVALID_PARAM", "Invalid long parameter: " + name);
+        }
+    }
+
+    private static @Nullable Instant parseInstantParam(ServerRequest request, String name) {
+        String raw = blankToNull(request.param(name).orElse(null));
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return Instant.parse(raw.trim());
+        } catch (DateTimeParseException ex) {
+            throw new ValidationDomainException(
+                    "INVALID_TIMESTAMP", "Invalid ISO-8601 timestamp parameter '" + name + "': " + raw);
+        }
+    }
+
+    private static <E extends Enum<E>> @Nullable E parseEnumParam(
+            ServerRequest request, String name, Class<E> enumType, String errorCode) {
+        String raw = blankToNull(request.param(name).orElse(null));
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return Enum.valueOf(enumType, raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            throw new ValidationDomainException(errorCode, "Unknown " + name + ": " + raw);
+        }
+    }
+
+    private static @Nullable String blankToNull(@Nullable String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
     private static String loadUiTemplate() {
         try (InputStream in = DltDeckWebHandler.class.getClassLoader().getResourceAsStream("dltdeck/ui/index.html")) {
             if (in == null) {
@@ -364,7 +464,13 @@ public final class DltDeckWebHandler {
             @Nullable ReplayOrderingMode orderingMode,
             @Nullable String payloadPatchJson,
             @Nullable Integer rateLimitPerSec,
-            @Nullable Integer maxRecords) {}
+            @Nullable Integer maxRecords,
+            @Nullable UUID targetMessageId,
+            @Nullable String messageKeyFilter,
+            @Nullable String keyFingerprintFilter) {}
 
     public record ApprovePlanBody(@Nullable String expectedSpecHash, @Nullable Boolean executeAsync) {}
+
+    public record ResumePlanBody(
+            @Nullable String expectedSpecHash, @Nullable String justification, @Nullable Boolean executeAsync) {}
 }

@@ -6,7 +6,6 @@ import io.github.duhanguler.dltdeck.core.fingerprint.ExceptionFingerprinter;
 import io.github.duhanguler.dltdeck.core.masking.PiiRedactor;
 import io.github.duhanguler.dltdeck.core.patch.JsonPayloadPatcher;
 import io.github.duhanguler.dltdeck.core.policy.AuditHashChain;
-import io.github.duhanguler.dltdeck.core.policy.BlastRadiusGuard;
 import io.github.duhanguler.dltdeck.core.policy.KeysetCursorCodec;
 import io.github.duhanguler.dltdeck.core.policy.MakerCheckerPolicy;
 import io.github.duhanguler.dltdeck.core.policy.ReplayHeaderSanitizer;
@@ -16,6 +15,8 @@ import io.github.duhanguler.dltdeck.starter.config.DltDeckProperties;
 import io.github.duhanguler.dltdeck.starter.service.LocalRateLimitCoordinator;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -30,6 +31,8 @@ import tools.jackson.databind.json.JsonMapper;
 @ConditionalOnProperty(prefix = "dlt.deck", name = "enabled", havingValue = "true", matchIfMissing = true)
 @ImportRuntimeHints(DltDeckRuntimeHints.class)
 public class DltDeckCoreAutoConfiguration {
+
+    private static final Logger log = LoggerFactory.getLogger(DltDeckCoreAutoConfiguration.class);
 
     /**
      * Private Jackson 3 {@link JsonMapper} qualified strictly for {@code spring-dlt-deck} internals;
@@ -85,18 +88,6 @@ public class DltDeckCoreAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public BlastRadiusGuard dltDeckBlastRadiusGuard(
-            @Qualifier("dltDeckInternal") Clock clock, DltDeckProperties properties) {
-        var r = properties.getReplay();
-        return new BlastRadiusGuard(
-                clock,
-                r.getBlastRadiusWindowSize(),
-                r.getBlastRadiusMaxReDltRatio(),
-                r.getBlastRadiusRetentionWindow());
-    }
-
-    @Bean
-    @ConditionalOnMissingBean
     public MakerCheckerPolicy dltDeckMakerCheckerPolicy() {
         return new MakerCheckerPolicy();
     }
@@ -110,8 +101,18 @@ public class DltDeckCoreAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public KeysetCursorCodec dltDeckKeysetCursorCodec(DltDeckProperties properties) {
-        return new KeysetCursorCodec(
-                properties.getStorage().getCursorHmacSecret().getBytes(StandardCharsets.UTF_8));
+        String secret = properties.getStorage().getCursorHmacSecret();
+        if (DltDeckProperties.Storage.DEFAULT_DEV_HMAC_SECRET.equals(secret)) {
+            if (properties.getSecurity().isFailOnDefaultSecrets()) {
+                throw new IllegalStateException(
+                        "Refusing to start with default development dlt.deck.storage.cursor-hmac-secret "
+                                + "while dlt.deck.security.fail-on-default-secrets=true. Configure a unique >=32-byte secret.");
+            }
+            log.warn(
+                    "spring-dlt-deck is using the default development cursorHmacSecret — "
+                            + "set dlt.deck.storage.cursor-hmac-secret in production");
+        }
+        return new KeysetCursorCodec(secret.getBytes(StandardCharsets.UTF_8));
     }
 
     @Bean
