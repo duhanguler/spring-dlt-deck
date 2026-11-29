@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/duhanguler/spring-dlt-deck
-  tag: "0.1.0"
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
 
 service:
@@ -34,8 +34,22 @@ serviceMonitor:
   enabled: false
   interval: 15s
 
+# Name of an existing Kubernetes Secret mounted via envFrom.secretRef.
+# Recommended keys:
+#   SPRING_DATASOURCE_USERNAME
+#   SPRING_DATASOURCE_PASSWORD
+#   DLT_DECK_STORAGE_CURSOR_HMAC_SECRET (32+ random bytes)
+#   DLT_DECK_STANDALONE_USERS_VIEWER_PASSWORD
+#   DLT_DECK_STANDALONE_USERS_OPERATOR_PASSWORD
+#   DLT_DECK_STANDALONE_USERS_APPROVER_PASSWORD
+#   DLT_DECK_MCP_API_TOKEN (only when DLT_DECK_MCP_ENABLED=true)
+existingSecret: ""
+
 env:
   SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/dltdeck"
   SPRING_KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
   SPRING_DATA_REDIS_HOST: "redis"
   DLT_DECK_INGESTION_ENABLED: "true"
+  DLT_DECK_REDIS_ENABLED: "false"
+  DLT_DECK_MCP_ENABLED: "false"
+  DLT_DECK_SECURITY_FAIL_ON_DEFAULT_SECRETS: "true"

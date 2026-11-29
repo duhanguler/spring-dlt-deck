@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   release:
-    name: Verify, Package SBOM & Create GitHub Release
+    name: Verify, Package SBOM, Publish Maven Central & GitHub Release
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -25,15 +25,75 @@ jobs:
           distribution: temurin
           java-version: "25"
           cache: maven
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: ${{ secrets.GPG_PRIVATE_KEY != '' && 'MAVEN_GPG_PASSPHRASE' || '' }}
 
       - name: Build Release Artifacts & CycloneDX SBOM
         run: ./mvnw clean verify -Prelease -B
+
+      - name: Publish Signed Artifacts to Maven Central
+        if: ${{ secrets.MAVEN_CENTRAL_USERNAME != '' && secrets.MAVEN_CENTRAL_PASSWORD != '' && secrets.GPG_PRIVATE_KEY != '' }}
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: ./mvnw deploy -Prelease,central-publish -DskipTests -B
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            target/sbom.json
+            target/classes/META-INF/sbom/application.cdx.json
             dlt-deck-core/target/dlt-deck-core-*.jar
+            dlt-deck-storage-jdbc/target/dlt-deck-storage-jdbc-*.jar
+            dlt-deck-storage-redis/target/dlt-deck-storage-redis-*.jar
             dlt-deck-spring-boot-starter/target/dlt-deck-spring-boot-starter-*.jar
+            dlt-deck-mcp/target/dlt-deck-mcp-*.jar
+            dlt-deck-test-support/target/dlt-deck-test-support-*.jar
+
+  publish-container:
+    name: Build & Push Multi-Arch Standalone Image to GHCR
+    runs-on: ubuntu-latest
+    needs: release
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push multi-arch standalone AOT image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dlt-deck-standalone/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

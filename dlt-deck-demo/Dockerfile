@@ -12,6 +12,7 @@ COPY dlt-deck-mcp dlt-deck-mcp
 COPY dlt-deck-test-support dlt-deck-test-support
 COPY dlt-deck-benchmarks dlt-deck-benchmarks
 COPY dlt-deck-demo dlt-deck-demo
+COPY dlt-deck-standalone dlt-deck-standalone
 RUN chmod +x mvnw && ./mvnw -pl dlt-deck-demo -am package -DskipTests -B
 
 # Stage 2: Extract Spring Boot layered JAR & train Java 25 AOT Cache (JEP 514/515) + Compact Object Headers (JEP 519)

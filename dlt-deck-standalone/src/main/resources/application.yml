@@ -1,0 +1,47 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: spring-dlt-deck-standalone
+  threads:
+    virtual:
+      enabled: true
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/dltdeck}
+    username: ${SPRING_DATASOURCE_USERNAME:dltdeck}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE:16}
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when_authorized
+  health:
+    redis:
+      enabled: ${DLT_DECK_REDIS_ENABLED:false}
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,dltdeck
+
+dlt:
+  deck:
+    base-path: ${DLT_DECK_BASE_PATH:/dlt-deck}
+    security:
+      fail-on-default-secrets: ${DLT_DECK_SECURITY_FAIL_ON_DEFAULT_SECRETS:true}
+    storage:
+      auto-migrate: ${DLT_DECK_STORAGE_AUTO_MIGRATE:true}
+      cursor-hmac-secret: ${DLT_DECK_STORAGE_CURSOR_HMAC_SECRET:dlt-deck-default-dev-hmac-secret-change-in-prod-32b}
+    redis:
+      enabled: ${DLT_DECK_REDIS_ENABLED:false}
+    mcp:
+      enabled: ${DLT_DECK_MCP_ENABLED:false}
