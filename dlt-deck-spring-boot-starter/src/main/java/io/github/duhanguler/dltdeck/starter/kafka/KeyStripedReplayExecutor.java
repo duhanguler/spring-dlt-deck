@@ -2,6 +2,7 @@ package io.github.duhanguler.dltdeck.starter.kafka;
 
 import io.github.duhanguler.dltdeck.core.jfr.DltIndeterminateRecoveryEvent;
 import io.github.duhanguler.dltdeck.core.jfr.DltReplayRecordEvent;
+import io.github.duhanguler.dltdeck.core.model.DltAlertEvent;
 import io.github.duhanguler.dltdeck.core.model.DltMessageDetail;
 import io.github.duhanguler.dltdeck.core.model.DltMessageSummary;
 import io.github.duhanguler.dltdeck.core.model.PlanStripeLease;
@@ -14,6 +15,7 @@ import io.github.duhanguler.dltdeck.core.policy.MakerCheckerPolicy;
 import io.github.duhanguler.dltdeck.core.policy.ReplayHeaderSanitizer;
 import io.github.duhanguler.dltdeck.core.spi.AuditLedgerRepository;
 import io.github.duhanguler.dltdeck.core.spi.BlastRadiusCoordinator;
+import io.github.duhanguler.dltdeck.core.spi.DltDeckAlertNotifier;
 import io.github.duhanguler.dltdeck.core.spi.DltMessageRepository;
 import io.github.duhanguler.dltdeck.core.spi.ReplayPlanRepository;
 import io.github.duhanguler.dltdeck.core.spi.ReplayRateLimitCoordinator;
@@ -48,14 +50,15 @@ import org.springframework.kafka.support.SendResult;
 import org.springframework.resilience.annotation.ConcurrencyLimit;
 
 /**
- * Multi-pod Key-Striped Virtual-Thread Replay Executor.
+ * Multi-pod Key-Striped Virtual-Thread Replay Executor with Crash-Safe Progressive Canary Staging.
  *
- * <p>Implements every production invariant (ADR-001, ADR-002, ADR-006):
+ * <p>Implements every production invariant (ADR-001, ADR-002, ADR-006, ADR-008):
  * <ol>
- *   <li>Distributed plan coordinator poller: any idle pod joins {@code RUNNING}/{@code APPROVED} plans
- *       and recovers expired stripes automatically on pod crashes.</li>
- *   <li>Deterministic stripe leasing ({@code dlt_deck_plan_stripes}) using frozen {@code plan.stripeCount()}.</li>
- *   <li>Two short DB transactions separated by Kafka I/O: TX1 atomically reserves plan {@code max_records} budget,
+ *   <li>Distributed plan coordinator poller: any idle pod joins {@code CANARY_RUNNING}/{@code RUNNING}/{@code APPROVED} plans,
+ *       evaluates {@code CANARY_SOAKING} soak windows, and recovers expired stripes automatically on pod crashes.</li>
+ *   <li>Deterministic stripe leasing ({@code dlt_deck_plan_stripes}) using frozen {@code plan.stripeCount()},
+ *       with atomic single-transaction stripe reset upon canary promotion.</li>
+ *   <li>Two short DB transactions separated by Kafka I/O: TX1 atomically reserves plan {@code max_records} / canary budget,
  *       claims the record, and increments {@code fencing_token}; Kafka publish runs with ZERO DB connection held;
  *       TX2 marks {@code PUBLISHED} / {@code FAILED_PUBLISH} / {@code INDETERMINATE} fenced by {@code fencing_token}.</li>
  *   <li>Ambiguous Kafka send timeouts &amp; network drops transition strictly to {@code INDETERMINATE}
@@ -95,6 +98,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
 
     private volatile @Nullable FaultInjectionHook faultHook;
     private volatile @Nullable Runnable onPlanProgressed;
+    private volatile DltDeckAlertNotifier alertNotifier = DltDeckAlertNotifier.NO_OP;
 
     public KeyStripedReplayExecutor(
             KafkaTemplate<byte[], byte[]> kafkaTemplate,
@@ -133,6 +137,10 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
 
     public void setOnPlanProgressed(@Nullable Runnable onPlanProgressed) {
         this.onPlanProgressed = onPlanProgressed;
+    }
+
+    public void setAlertNotifier(@Nullable DltDeckAlertNotifier alertNotifier) {
+        this.alertNotifier = alertNotifier == null ? DltDeckAlertNotifier.NO_OP : alertNotifier;
     }
 
     @Override
@@ -180,12 +188,21 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
     }
 
     /**
-     * Discovers {@code RUNNING} and {@code APPROVED} plans with workable (PENDING or expired-lease ACTIVE)
-     * stripes so any pod in the cluster collaborates on stripe execution and automatically recovers pod crashes.
+     * Evaluates {@code CANARY_SOAKING} plans (zero-tolerance canary gate + atomic single-TX promotion)
+     * and discovers {@code CANARY_RUNNING}, {@code RUNNING}, and {@code APPROVED} plans with workable stripes
+     * so any pod in the cluster collaborates on execution and recovers pod crashes automatically.
      */
     public int pollActivePlansOnce() {
         Instant now = Instant.now(clock);
+        // 1. Evaluate soaking canary plans first so newly promoted plans are immediately picked up below.
+        for (ReplayPlan soaking : planRepository.findByStatus(ReplayPlanStatus.CANARY_SOAKING)) {
+            if (!inFlightPlans.contains(soaking.id())) {
+                evaluateCanarySoakingPlan(soaking.id(), now);
+            }
+        }
+
         List<ReplayPlan> candidates = new ArrayList<>();
+        candidates.addAll(planRepository.findByStatus(ReplayPlanStatus.CANARY_RUNNING));
         candidates.addAll(planRepository.findByStatus(ReplayPlanStatus.RUNNING));
         candidates.addAll(planRepository.findByStatus(ReplayPlanStatus.APPROVED));
 
@@ -198,6 +215,10 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             boolean workable = plan.status() == ReplayPlanStatus.APPROVED
                     || stripeLeaseStore.hasWorkableStripes(planId, now);
             if (!workable) {
+                // Recover plans whose stripes completed just before a pod crash prior to state transition
+                if (plan.status() == ReplayPlanStatus.CANARY_RUNNING || plan.status() == ReplayPlanStatus.RUNNING) {
+                    finalizePlanIfAllStripesDone(planId);
+                }
                 continue;
             }
             if (inFlightPlans.add(planId)) {
@@ -217,7 +238,8 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
     }
 
     /**
-     * Executes an approved or running replay plan using deterministic multi-pod stripe leasing and Virtual Threads.
+     * Executes an approved, canary-running, soaking, or running replay plan using deterministic multi-pod
+     * stripe leasing and Virtual Threads.
      */
     @ConcurrencyLimit(4)
     public ReplayPlan executePlan(UUID planId, String workerPodId) {
@@ -235,19 +257,35 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                 .orElseThrow(() -> new io.github.duhanguler.dltdeck.core.exception.NotFoundException(
                         "PLAN_NOT_FOUND", "Replay plan not found: " + planId));
 
+        if (plan.status() == ReplayPlanStatus.CANARY_SOAKING) {
+            makerCheckerPolicy.verifyPlanSpecIntegrity(plan, null);
+            ReplayPlan evaluated = evaluateCanarySoakingPlan(planId, Instant.now(clock));
+            if (evaluated.status() != ReplayPlanStatus.RUNNING) {
+                return evaluated;
+            }
+            plan = evaluated;
+        }
+
         makerCheckerPolicy.verifyExecutionIntegrity(plan);
         targetTopicValidator.validateReplayTarget(plan.targetTopic());
 
         int stripeCount = Math.max(1, plan.stripeCount());
         stripeLeaseStore.initializeStripes(planId, stripeCount);
-        planRepository.updateStatus(planId, ReplayPlanStatus.APPROVED, ReplayPlanStatus.RUNNING, null);
+        if (plan.status() == ReplayPlanStatus.APPROVED) {
+            ReplayPlanStatus initialExecStatus =
+                    (plan.hasCanaryStage() && !plan.canaryPassed())
+                            ? ReplayPlanStatus.CANARY_RUNNING
+                            : ReplayPlanStatus.RUNNING;
+            planRepository.updateStatus(planId, ReplayPlanStatus.APPROVED, initialExecStatus, null);
+        }
 
+        final ReplayPlan execPlan = plan;
         int concurrency = Math.min(stripeCount, Math.max(1, properties.getReplay().getMaxConcurrentStripes()));
         List<Future<?>> futures = new ArrayList<>(concurrency);
         for (int i = 0; i < concurrency; i++) {
             int workerIdx = i;
             futures.add(stripeVirtualExecutor.submit(
-                    () -> runStripeWorkerLoop(plan, workerPodId + "-w" + workerIdx, stripeCount)));
+                    () -> runStripeWorkerLoop(execPlan, workerPodId + "-w" + workerIdx, stripeCount)));
         }
         for (Future<?> f : futures) {
             try {
@@ -269,10 +307,15 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         UUID planId = plan.id();
         while (true) {
             ReplayPlan latest = planRepository.findById(planId).orElse(null);
-            if (latest == null || latest.status() != ReplayPlanStatus.RUNNING) {
+            if (latest == null
+                    || (latest.status() != ReplayPlanStatus.RUNNING
+                            && latest.status() != ReplayPlanStatus.CANARY_RUNNING)) {
                 return;
             }
-            if (latest.totalClaimed() >= latest.maxRecords()) {
+            int effectiveCap = latest.status() == ReplayPlanStatus.CANARY_RUNNING
+                    ? latest.effectiveCanaryTargetClaimed()
+                    : latest.maxRecords();
+            if (latest.totalClaimed() >= effectiveCap) {
                 return;
             }
             Instant now = Instant.now(clock);
@@ -300,18 +343,32 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         try {
             while (true) {
                 ReplayPlan latest = planRepository.findById(planId).orElse(null);
-                if (latest == null || latest.status() != ReplayPlanStatus.RUNNING) {
+                if (latest == null
+                        || (latest.status() != ReplayPlanStatus.RUNNING
+                                && latest.status() != ReplayPlanStatus.CANARY_RUNNING)) {
                     stripePaused = true;
                     break;
                 }
-                int remainingBudget = Math.max(0, latest.maxRecords() - latest.totalClaimed());
+                boolean canaryPhase = latest.status() == ReplayPlanStatus.CANARY_RUNNING;
+                int effectiveCap = canaryPhase ? latest.effectiveCanaryTargetClaimed() : latest.maxRecords();
+                int remainingBudget = Math.max(0, effectiveCap - latest.totalClaimed());
                 if (remainingBudget <= 0) {
                     break;
                 }
-                if (blastRadiusCoordinator.evaluate(planId).tripped()) {
-                    planRepository.updateStatus(
-                            planId, ReplayPlanStatus.RUNNING, ReplayPlanStatus.PAUSED_BLAST_RADIUS, null);
-                    stripeLeaseStore.pauseAllStripes(planId);
+
+                if (canaryPhase) {
+                    int canaryErrors = computeCanaryErrors(latest);
+                    if (canaryErrors > latest.canaryMaxFailures()) {
+                        tripCanaryFailure(latest, canaryErrors);
+                        stripePaused = true;
+                        break;
+                    }
+                } else if (blastRadiusCoordinator.evaluate(planId).tripped()) {
+                    if (planRepository.updateStatus(
+                            planId, ReplayPlanStatus.RUNNING, ReplayPlanStatus.PAUSED_BLAST_RADIUS, null)) {
+                        stripeLeaseStore.pauseAllStripes(planId);
+                        emitBlastRadiusAlert(latest);
+                    }
                     stripePaused = true;
                     notifyPlanProgressed();
                     break;
@@ -362,7 +419,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                     // Acquire global/local rate-limit permit
                     acquireRateLimitPermit(planId, plan.rateLimitPerSec());
 
-                    // Short TX1: atomically reserve plan budget + claim record + fencing_token++ (commits BEFORE Kafka I/O!)
+                    // Short TX1: atomically reserve plan/canary budget + claim record + fencing_token++ (commits BEFORE Kafka I/O!)
                     Instant claimNow = Instant.now(clock);
                     Instant msgExpiry = claimNow.plus(properties.getReplay().getMessageLeaseDuration());
                     Optional<DltMessageRepository.ClaimedMessage> claimedOpt =
@@ -374,11 +431,16 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                                     claimNow);
                     if (claimedOpt.isEmpty()) {
                         ReplayPlan check = planRepository.findById(planId).orElse(null);
-                        if (check == null || check.status() != ReplayPlanStatus.RUNNING) {
+                        if (check == null
+                                || (check.status() != ReplayPlanStatus.RUNNING
+                                        && check.status() != ReplayPlanStatus.CANARY_RUNNING)) {
                             stripePaused = true;
                             break;
                         }
-                        if (check.totalClaimed() >= check.maxRecords()) {
+                        int cap = check.status() == ReplayPlanStatus.CANARY_RUNNING
+                                ? check.effectiveCanaryTargetClaimed()
+                                : check.maxRecords();
+                        if (check.totalClaimed() >= cap) {
                             break;
                         }
                         continue;
@@ -393,7 +455,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                         merkleBatch.add(detail.summary().id());
                         blastRadiusCoordinator.recordPublished(planId);
                         if (merkleBatch.size() >= merkleBatchSize) {
-                            flushMerkleCheckpoint(planId, merkleBatch);
+                            flushMerkleCheckpoint(plan, merkleBatch);
                             merkleBatch.clear();
                         }
                     } else if (outcome == ReplayOutcome.FAILED_PUBLISH || outcome == ReplayOutcome.INDETERMINATE_CRASH) {
@@ -409,6 +471,17 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                                 planRepository.incrementCounters(planId, 0, 0, 0, 0, blocked, 0);
                             }
                         }
+                        if (canaryPhase) {
+                            ReplayPlan refreshed = planRepository.findById(planId).orElse(null);
+                            if (refreshed != null && refreshed.status() == ReplayPlanStatus.CANARY_RUNNING) {
+                                int canaryErrors = computeCanaryErrors(refreshed);
+                                if (canaryErrors > refreshed.canaryMaxFailures()) {
+                                    tripCanaryFailure(refreshed, canaryErrors);
+                                    stripePaused = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 if (stripePaused || !madeProgress) {
@@ -418,7 +491,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             completedNormally = true;
         } finally {
             if (!merkleBatch.isEmpty()) {
-                flushMerkleCheckpoint(planId, merkleBatch);
+                flushMerkleCheckpoint(plan, merkleBatch);
             }
             if (completedNormally && !stripePaused && lease.leaseOwner() != null) {
                 stripeLeaseStore.markCompleted(planId, lease.stripeId(), lease.leaseOwner(), lease.fencingToken());
@@ -504,6 +577,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             if (messageRepository.markIndeterminate(
                     summary.id(), fencingToken, classified.reason(), Instant.now(clock))) {
                 planRepository.incrementCounters(planId, 0, 0, 0, 1, 0, 0);
+                emitIndeterminateAlert(summary, planId, classified.reason());
             }
             outcomeLabel = "INDETERMINATE";
             return ReplayOutcome.INDETERMINATE_CRASH;
@@ -521,7 +595,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         }
     }
 
-    private void flushMerkleCheckpoint(UUID planId, List<UUID> publishedIds) {
+    private void flushMerkleCheckpoint(ReplayPlan plan, List<UUID> publishedIds) {
         String merkleRoot = auditHashChain.computeMerkleRoot(publishedIds);
         String details = "{\"batchSize\":" + publishedIds.size() + ",\"firstId\":\"" + publishedIds.getFirst()
                 + "\",\"lastId\":\"" + publishedIds.getLast() + "\"}";
@@ -531,10 +605,11 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                 "SYSTEM",
                 "BATCH_MERKLE_CHECKPOINT",
                 "REPLAY_PLAN",
-                planId.toString(),
+                plan.id().toString(),
                 merkleRoot,
                 details,
-                Instant.now(clock));
+                Instant.now(clock),
+                plan.dltTopicFilter());
     }
 
     private ReplayPlan finalizePlanIfAllStripesDone(UUID planId) {
@@ -544,6 +619,32 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         boolean allCompleted = !stripes.isEmpty()
                 && stripes.stream().allMatch(s -> s.status() == PlanStripeLease.StripeStatus.COMPLETED);
         ReplayPlan current = planRepository.findById(planId).orElseThrow();
+
+        if (current.status() == ReplayPlanStatus.CANARY_RUNNING) {
+            int canaryErrors = computeCanaryErrors(current);
+            if (canaryErrors > current.canaryMaxFailures()) {
+                tripCanaryFailure(current, canaryErrors);
+                return planRepository.findById(planId).orElse(current);
+            }
+            boolean canaryCapReached = current.totalClaimed() >= current.effectiveCanaryTargetClaimed();
+            if (noActiveStripes && (allCompleted || canaryCapReached)) {
+                Instant now = Instant.now(clock);
+                Instant soakUntil = now.plusSeconds(Math.max(0, current.canarySoakSeconds()));
+                if (planRepository.enterCanarySoaking(planId, soakUntil, current.canaryBaselineReDlt())) {
+                    auditCanaryTransition(
+                            current,
+                            "CANARY_SOAKING_STARTED",
+                            "{\"canaryClaimed\":" + current.totalClaimed() + ",\"soakSeconds\":"
+                                    + current.canarySoakSeconds() + ",\"soakUntil\":\"" + soakUntil + "\"}");
+                    if (current.canarySoakSeconds() == 0) {
+                        return evaluateCanarySoakingPlan(planId, now);
+                    }
+                }
+                return planRepository.findById(planId).orElse(current);
+            }
+            return current;
+        }
+
         boolean budgetExhausted = current.totalClaimed() >= current.maxRecords();
         if (noActiveStripes && (allCompleted || budgetExhausted) && current.status() == ReplayPlanStatus.RUNNING) {
             ReplayPlanStatus terminal = (current.totalFailed() > 0
@@ -558,6 +659,141 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
     }
 
     /**
+     * Evaluates a soaking canary plan under the zero-tolerance canary gate; promotes atomically
+     * (with single-TX reset of all stripes back to PENDING) once {@code now >= canarySoakUntil}.
+     */
+    public ReplayPlan evaluateCanarySoakingPlan(UUID planId, Instant now) {
+        ReplayPlan latest = planRepository.findById(planId).orElseThrow();
+        if (latest.status() != ReplayPlanStatus.CANARY_SOAKING) {
+            return latest;
+        }
+        int canaryErrors = computeCanaryErrors(latest);
+        if (canaryErrors > latest.canaryMaxFailures()) {
+            tripCanaryFailure(latest, canaryErrors);
+            return planRepository.findById(planId).orElse(latest);
+        }
+        Instant soakUntil = latest.canarySoakUntil();
+        if (soakUntil == null || !now.isBefore(soakUntil)) {
+            boolean promoted = planRepository.promoteCanaryToRunningAndResetStripes(planId, now);
+            if (promoted) {
+                auditCanaryTransition(
+                        latest,
+                        "CANARY_PROMOTED",
+                        "{\"canaryClaimed\":" + latest.totalClaimed() + ",\"canaryMaxFailures\":"
+                                + latest.canaryMaxFailures() + "}");
+                emitAlert(new DltAlertEvent(
+                        UUID.randomUUID(),
+                        DltAlertEvent.AlertType.PLAN_CANARY_PROMOTED,
+                        DltAlertEvent.AlertSeverity.INFO,
+                        "canary-promoted:" + planId,
+                        "Canary passed for replay plan '" + latest.name() + "'",
+                        "Canary soak completed cleanly (" + latest.totalClaimed()
+                                + " canary records, 0 excess errors). Full batch replay promoted.",
+                        latest.dltTopicFilter(),
+                        planId,
+                        Map.of(
+                                "planName", latest.name(),
+                                "targetTopic", latest.targetTopic(),
+                                "canaryClaimed", Integer.toString(latest.totalClaimed())),
+                        now));
+                notifyPlanProgressed();
+            }
+        }
+        return planRepository.findById(planId).orElse(latest);
+    }
+
+    private int computeCanaryErrors(ReplayPlan plan) {
+        int reDltDelta = Math.max(0, plan.totalReDlt() - plan.canaryBaselineReDlt());
+        return reDltDelta + plan.totalFailed() + plan.totalIndeterminate();
+    }
+
+    private void tripCanaryFailure(ReplayPlan plan, int observedErrors) {
+        boolean paused = planRepository.updateStatus(
+                plan.id(), plan.status(), ReplayPlanStatus.PAUSED_BLAST_RADIUS, null);
+        if (!paused) {
+            return;
+        }
+        stripeLeaseStore.pauseAllStripes(plan.id());
+        auditCanaryTransition(
+                plan,
+                "CANARY_FAILED",
+                "{\"observedErrors\":" + observedErrors + ",\"canaryMaxFailures\":" + plan.canaryMaxFailures()
+                        + ",\"previousStatus\":\"" + plan.status().name() + "\"}");
+        emitAlert(new DltAlertEvent(
+                UUID.randomUUID(),
+                DltAlertEvent.AlertType.PLAN_CANARY_FAILED,
+                DltAlertEvent.AlertSeverity.CRITICAL,
+                "canary-failed:" + plan.id(),
+                "Canary failed for replay plan '" + plan.name() + "'",
+                "Observed " + observedErrors + " canary error(s) (max allowed: " + plan.canaryMaxFailures()
+                        + "). Plan paused fail-closed in PAUSED_BLAST_RADIUS.",
+                plan.dltTopicFilter(),
+                plan.id(),
+                Map.of(
+                        "planName", plan.name(),
+                        "targetTopic", plan.targetTopic(),
+                        "observedErrors", Integer.toString(observedErrors),
+                        "maxAllowed", Integer.toString(plan.canaryMaxFailures())),
+                Instant.now(clock)));
+        notifyPlanProgressed();
+    }
+
+    private void auditCanaryTransition(ReplayPlan plan, String action, String detailsJson) {
+        auditRepository.append(
+                UUID.randomUUID(),
+                properties.getPodId(),
+                "SYSTEM",
+                action,
+                "REPLAY_PLAN",
+                plan.id().toString(),
+                null,
+                detailsJson,
+                Instant.now(clock),
+                plan.dltTopicFilter());
+    }
+
+    private void emitBlastRadiusAlert(ReplayPlan plan) {
+        emitAlert(new DltAlertEvent(
+                UUID.randomUUID(),
+                DltAlertEvent.AlertType.BLAST_RADIUS_TRIPPED,
+                DltAlertEvent.AlertSeverity.CRITICAL,
+                "blast-radius:" + plan.id(),
+                "Blast-radius circuit breaker tripped for plan '" + plan.name() + "'",
+                "Replay plan paused automatically after excessive correlated re-DLTs (reDlt=" + plan.totalReDlt()
+                        + ", published=" + plan.totalPublished() + ").",
+                plan.dltTopicFilter(),
+                plan.id(),
+                Map.of(
+                        "planName", plan.name(),
+                        "targetTopic", plan.targetTopic(),
+                        "totalReDlt", Integer.toString(plan.totalReDlt()),
+                        "totalPublished", Integer.toString(plan.totalPublished())),
+                Instant.now(clock)));
+    }
+
+    private void emitIndeterminateAlert(DltMessageSummary summary, @Nullable UUID planId, String reason) {
+        emitAlert(new DltAlertEvent(
+                UUID.randomUUID(),
+                DltAlertEvent.AlertType.INDETERMINATE_DETECTED,
+                DltAlertEvent.AlertSeverity.CRITICAL,
+                "indeterminate:" + summary.dltTopic() + ":" + (planId == null ? summary.id() : planId),
+                "INDETERMINATE replay record detected on " + summary.dltTopic(),
+                "Message " + summary.id() + " transitioned fail-closed to INDETERMINATE: " + reason,
+                summary.dltTopic(),
+                planId,
+                Map.of("messageId", summary.id().toString(), "coordinates", summary.dltCoordinates().toString()),
+                Instant.now(clock)));
+    }
+
+    private void emitAlert(DltAlertEvent event) {
+        try {
+            alertNotifier.notify(event);
+        } catch (Exception ex) {
+            log.debug("Alert dispatch skipped: {}", ex.getMessage());
+        }
+    }
+
+    /**
      * Sweeps expired {@code CLAIMED} leases strictly to {@code INDETERMINATE} (never silently re-publishing!).
      */
     public List<DltMessageSummary> sweepExpiredLeases() {
@@ -567,6 +803,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             if (msg.activePlanId() != null) {
                 planRepository.incrementCounters(msg.activePlanId(), 0, 0, 0, 1, 0, 0);
             }
+            emitIndeterminateAlert(msg, msg.activePlanId(), "Expired CLAIMED lease swept fail-closed");
             DltIndeterminateRecoveryEvent jfr = new DltIndeterminateRecoveryEvent();
             if (jfr.isEnabled()) {
                 jfr.messageId = msg.id().toString();

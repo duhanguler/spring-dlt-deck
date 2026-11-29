@@ -34,7 +34,8 @@ public final class DltDeckSchemaMigrator {
 
     private static final List<MigrationSpec> MIGRATIONS = List.of(
             new MigrationSpec("V001", "initial_schema", "V001__initial_schema.sql"),
-            new MigrationSpec("V002", "v020_operational_state", "V002__v020_operational_state.sql"));
+            new MigrationSpec("V002", "v020_operational_state", "V002__v020_operational_state.sql"),
+            new MigrationSpec("V003", "v030_enterprise_governance", "V003__v030_enterprise_governance.sql"));
 
     private final DataSource dataSource;
     private final DltDeckDatabaseDialect dialect;

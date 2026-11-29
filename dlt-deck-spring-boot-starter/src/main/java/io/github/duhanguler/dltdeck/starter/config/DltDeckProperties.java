@@ -21,6 +21,7 @@ public class DltDeckProperties {
     private final Storage storage = new Storage();
     private final Security security = new Security();
     private final Ui ui = new Ui();
+    private final Alerts alerts = new Alerts();
 
     public boolean isEnabled() {
         return enabled;
@@ -70,6 +71,10 @@ public class DltDeckProperties {
 
     public Ui getUi() {
         return ui;
+    }
+
+    public Alerts getAlerts() {
+        return alerts;
     }
 
     public static class Kafka {
@@ -507,6 +512,8 @@ public class DltDeckProperties {
         private @Nullable String viewerRole = "DLT_VIEWER";
         private @Nullable String operatorRole = "DLT_OPERATOR";
         private @Nullable String approverRole = "DLT_APPROVER";
+        private final Oidc oidc = new Oidc();
+        private final TopicRbac topicRbac = new TopicRbac();
 
         public boolean isEnabled() {
             return enabled;
@@ -554,6 +561,280 @@ public class DltDeckProperties {
 
         public void setApproverRole(@Nullable String approverRole) {
             this.approverRole = approverRole;
+        }
+
+        public Oidc getOidc() {
+            return oidc;
+        }
+
+        public TopicRbac getTopicRbac() {
+            return topicRbac;
+        }
+    }
+
+    public static class Oidc {
+        private List<String> usernameClaims = new ArrayList<>(List.of("preferred_username", "email", "sub"));
+        private List<String> groupsClaims = new ArrayList<>(List.of("groups", "roles", "realm_access.roles", "cognito:groups"));
+        private List<String> approverGroups = new ArrayList<>();
+        private List<String> operatorGroups = new ArrayList<>();
+        private List<String> viewerGroups = new ArrayList<>();
+
+        public List<String> getUsernameClaims() {
+            return usernameClaims;
+        }
+
+        public void setUsernameClaims(List<String> usernameClaims) {
+            this.usernameClaims = usernameClaims;
+        }
+
+        public List<String> getGroupsClaims() {
+            return groupsClaims;
+        }
+
+        public void setGroupsClaims(List<String> groupsClaims) {
+            this.groupsClaims = groupsClaims;
+        }
+
+        public List<String> getApproverGroups() {
+            return approverGroups;
+        }
+
+        public void setApproverGroups(List<String> approverGroups) {
+            this.approverGroups = approverGroups;
+        }
+
+        public List<String> getOperatorGroups() {
+            return operatorGroups;
+        }
+
+        public void setOperatorGroups(List<String> operatorGroups) {
+            this.operatorGroups = operatorGroups;
+        }
+
+        public List<String> getViewerGroups() {
+            return viewerGroups;
+        }
+
+        public void setViewerGroups(List<String> viewerGroups) {
+            this.viewerGroups = viewerGroups;
+        }
+    }
+
+    public static class TopicRbac {
+        private boolean enabled = false;
+        private List<String> bypassGroups = new ArrayList<>(List.of("platform-admins", "ROLE_ADMIN"));
+        private List<TopicRule> rules = new ArrayList<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public List<String> getBypassGroups() {
+            return bypassGroups;
+        }
+
+        public void setBypassGroups(List<String> bypassGroups) {
+            this.bypassGroups = bypassGroups;
+        }
+
+        public List<TopicRule> getRules() {
+            return rules;
+        }
+
+        public void setRules(List<TopicRule> rules) {
+            this.rules = rules;
+        }
+    }
+
+    public static class TopicRule {
+        private String name = "rule";
+        private String topicPattern = "";
+        private @Nullable String targetTopicPattern;
+        private List<String> allowedGroups = new ArrayList<>();
+        private List<String> permissions = new ArrayList<>(List.of("READ"));
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(String name) {
+            this.name = name;
+        }
+
+        public String getTopicPattern() {
+            return topicPattern;
+        }
+
+        public void setTopicPattern(String topicPattern) {
+            this.topicPattern = topicPattern;
+        }
+
+        public @Nullable String getTargetTopicPattern() {
+            return targetTopicPattern;
+        }
+
+        public void setTargetTopicPattern(@Nullable String targetTopicPattern) {
+            this.targetTopicPattern = targetTopicPattern;
+        }
+
+        public List<String> getAllowedGroups() {
+            return allowedGroups;
+        }
+
+        public void setAllowedGroups(List<String> allowedGroups) {
+            this.allowedGroups = allowedGroups;
+        }
+
+        public List<String> getPermissions() {
+            return permissions;
+        }
+
+        public void setPermissions(List<String> permissions) {
+            this.permissions = permissions;
+        }
+    }
+
+    public static class Alerts {
+        private boolean enabled = false;
+        private Duration dedupCooldown = Duration.ofMinutes(5);
+        private int clusterSpikeThreshold = 50;
+        private int maxQueueSize = 256;
+        private @Nullable String externalBaseUrl;
+        private List<AlertChannel> channels = new ArrayList<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public Duration getDedupCooldown() {
+            return dedupCooldown;
+        }
+
+        public void setDedupCooldown(Duration dedupCooldown) {
+            this.dedupCooldown = dedupCooldown;
+        }
+
+        public int getClusterSpikeThreshold() {
+            return clusterSpikeThreshold;
+        }
+
+        public void setClusterSpikeThreshold(int clusterSpikeThreshold) {
+            this.clusterSpikeThreshold = clusterSpikeThreshold;
+        }
+
+        public int getMaxQueueSize() {
+            return maxQueueSize;
+        }
+
+        public void setMaxQueueSize(int maxQueueSize) {
+            this.maxQueueSize = maxQueueSize;
+        }
+
+        public @Nullable String getExternalBaseUrl() {
+            return externalBaseUrl;
+        }
+
+        public void setExternalBaseUrl(@Nullable String externalBaseUrl) {
+            this.externalBaseUrl = externalBaseUrl;
+        }
+
+        public List<AlertChannel> getChannels() {
+            return channels;
+        }
+
+        public void setChannels(List<AlertChannel> channels) {
+            this.channels = channels;
+        }
+    }
+
+    public enum AlertChannelType {
+        WEBHOOK,
+        SLACK,
+        PAGERDUTY,
+        TEAMS
+    }
+
+    public static class AlertChannel {
+        private String name = "default";
+        private AlertChannelType type = AlertChannelType.WEBHOOK;
+        private String url = "";
+        private @Nullable String secret;
+        private @Nullable String routingKey;
+        private io.github.duhanguler.dltdeck.core.model.DltAlertEvent.AlertSeverity minSeverity =
+                io.github.duhanguler.dltdeck.core.model.DltAlertEvent.AlertSeverity.WARN;
+        private List<io.github.duhanguler.dltdeck.core.model.DltAlertEvent.AlertType> eventTypes = new ArrayList<>();
+        private List<String> topicPatterns = new ArrayList<>();
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(String name) {
+            this.name = name;
+        }
+
+        public AlertChannelType getType() {
+            return type;
+        }
+
+        public void setType(AlertChannelType type) {
+            this.type = type;
+        }
+
+        public String getUrl() {
+            return url;
+        }
+
+        public void setUrl(String url) {
+            this.url = url;
+        }
+
+        public @Nullable String getSecret() {
+            return secret;
+        }
+
+        public void setSecret(@Nullable String secret) {
+            this.secret = secret;
+        }
+
+        public @Nullable String getRoutingKey() {
+            return routingKey;
+        }
+
+        public void setRoutingKey(@Nullable String routingKey) {
+            this.routingKey = routingKey;
+        }
+
+        public io.github.duhanguler.dltdeck.core.model.DltAlertEvent.AlertSeverity getMinSeverity() {
+            return minSeverity;
+        }
+
+        public void setMinSeverity(io.github.duhanguler.dltdeck.core.model.DltAlertEvent.AlertSeverity minSeverity) {
+            this.minSeverity = minSeverity;
+        }
+
+        public List<io.github.duhanguler.dltdeck.core.model.DltAlertEvent.AlertType> getEventTypes() {
+            return eventTypes;
+        }
+
+        public void setEventTypes(List<io.github.duhanguler.dltdeck.core.model.DltAlertEvent.AlertType> eventTypes) {
+            this.eventTypes = eventTypes;
+        }
+
+        public List<String> getTopicPatterns() {
+            return topicPatterns;
+        }
+
+        public void setTopicPatterns(List<String> topicPatterns) {
+            this.topicPatterns = topicPatterns;
         }
     }
 

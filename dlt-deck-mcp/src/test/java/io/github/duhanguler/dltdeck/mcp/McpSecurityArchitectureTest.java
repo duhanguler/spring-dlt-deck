@@ -30,7 +30,10 @@ class McpSecurityArchitectureTest {
             "executeApprovedPlan",
             "executePlan",
             "resolveIndeterminate",
-            "discardMessage");
+            "discardMessage",
+            "bulkDiscardMessages",
+            "bulkResolveIndeterminate",
+            "sendTestAlert");
 
     @ArchTest
     static final ArchRule mcpModuleCannotInvokePrivilegedApprovalOrMutationPaths = noClasses()

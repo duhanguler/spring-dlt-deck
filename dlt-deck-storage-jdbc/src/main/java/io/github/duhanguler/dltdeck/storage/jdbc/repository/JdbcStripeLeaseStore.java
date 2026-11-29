@@ -191,6 +191,22 @@ public final class JdbcStripeLeaseStore implements StripeLeaseStore {
     }
 
     @Override
+    public int resetAllStripesToPending(UUID planId) {
+        Integer updated = txTemplate.execute(_ -> jdbcClient
+                .sql("""
+                        UPDATE dlt_deck_plan_stripes
+                        SET status = 'PENDING',
+                            lease_owner = NULL,
+                            lease_expires_at = NULL,
+                            fencing_token = fencing_token + 1
+                        WHERE plan_id = :planId
+                        """)
+                .param("planId", planId)
+                .update());
+        return updated == null ? 0 : updated;
+    }
+
+    @Override
     public boolean hasWorkableStripes(UUID planId, Instant now) {
         Long count = jdbcClient
                 .sql("""

@@ -4,6 +4,8 @@ public enum ReplayPlanStatus {
     DRAFT,
     PENDING_APPROVAL,
     APPROVED,
+    CANARY_RUNNING,
+    CANARY_SOAKING,
     RUNNING,
     PAUSED,
     PAUSED_BLAST_RADIUS,
@@ -13,11 +15,15 @@ public enum ReplayPlanStatus {
     CANCELLED;
 
     public boolean isExecutable() {
-        return this == APPROVED || this == RUNNING;
+        return this == APPROVED || this == CANARY_RUNNING || this == RUNNING;
+    }
+
+    public boolean isCanaryActive() {
+        return this == CANARY_RUNNING || this == CANARY_SOAKING;
     }
 
     public boolean isPausable() {
-        return this == RUNNING;
+        return this == CANARY_RUNNING || this == CANARY_SOAKING || this == RUNNING;
     }
 
     public boolean isResumable() {
@@ -27,6 +33,8 @@ public enum ReplayPlanStatus {
     public boolean isCancellable() {
         return this == PENDING_APPROVAL
                 || this == APPROVED
+                || this == CANARY_RUNNING
+                || this == CANARY_SOAKING
                 || this == RUNNING
                 || this == PAUSED
                 || this == PAUSED_BLAST_RADIUS;

@@ -919,7 +919,7 @@
         <span class="dk-brand-mark" aria-hidden="true">D</span>
         <span>spring-dlt-deck</span>
       </a>
-      <span class="dk-ver dk-mono">v0.1</span>
+      <span class="dk-ver dk-mono">v0.3</span>
       <span class="dk-crumb-sep">/</span>
       <span class="dk-crumb dk-crumb-cur" id="dk-crumb-cur">Operations Overview</span>
     </div>
@@ -933,6 +933,8 @@
     </button>
 
     <div class="dk-top-right">
+      <span class="dk-badge dk-badge-info dk-mono" id="dk-rbac-pill" hidden="hidden">SCOPED RBAC</span>
+      <button type="button" class="dk-btn dk-btn-sm" id="dk-test-alert-btn" hidden="hidden" title="Send test alert to configured channels (Approver)">Test Alert</button>
       <span class="dk-badge dk-badge-ok dk-mono" id="dk-live-pill"><span class="dk-dot"></span>LIVE</span>
       <button type="button" class="dk-btn dk-btn-ghost dk-btn-icon dk-status-hide-sm" id="dk-refresh-btn" title="Refresh data (r)" aria-label="Refresh">
         <svg class="dk-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
@@ -995,14 +997,14 @@
       <div>
         <div class="dk-rail-group-title">Governance</div>
         <nav class="dk-nav-list">
-          <button type="button" class="dk-nav-item" data-nav="approvals" data-rail-label="approval queue replay plans four eyes">
+          <button type="button" class="dk-nav-item" data-nav="approvals" data-rail-label="approval queue replay plans four eyes canary">
             <span class="dk-nav-left">
               <svg class="dk-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
               <span class="dk-nav-label">Approval Queue</span>
             </span>
             <span class="dk-nav-count dk-mono dk-tabular" id="nav-count-approvals">0</span>
           </button>
-          <button type="button" class="dk-nav-item" data-nav="draft" data-rail-label="draft replay plan merge patch">
+          <button type="button" class="dk-nav-item" data-nav="draft" data-rail-label="draft replay plan merge patch canary">
             <span class="dk-nav-left">
               <svg class="dk-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
               <span class="dk-nav-label">Draft Replay Plan</span>
@@ -1023,6 +1025,7 @@
       <div class="dk-user-block">
         <div class="dk-user-name" id="dk-actor-name">authenticated</div>
         <div class="dk-user-role dk-mono" id="dk-actor-role">VIEWER</div>
+        <div class="dk-user-role dk-mono" id="dk-actor-groups"></div>
       </div>
       <span class="dk-badge dk-badge-neutral dk-mono" id="dk-pod-chip">pod</span>
     </div>
@@ -1145,6 +1148,8 @@
     drawerOpen: false,
     drawerTab: "overview",
     inspected: null,
+    payloadViewMode: "decoded",
+    selectedMessageIds: new Set(),
     patchDraft: "",
     patchResult: null,
     dryRunTier: "TIER_1_VALIDATE",
@@ -1161,6 +1166,9 @@
       orderingMode: "PRESERVE_KEY_ORDER",
       rateLimitPerSec: 100,
       maxRecords: 200,
+      canaryCount: 0,
+      canarySoakSeconds: 0,
+      canaryMaxFailures: 0,
       payloadPatchJson: ""
     },
     cmdkIdx: 0,
@@ -1254,10 +1262,12 @@
       case "PENDING_APPROVAL":
       case "BLOCKED_BY_PRIOR_KEY_FAILURE":
       case "CLAIMED":
+      case "CANARY_SOAKING":
       case "RUNNING":
       case "PAUSED":
         return "warn";
       case "NEW":
+      case "CANARY_RUNNING":
         return "info";
       case "CANCELLED":
         return "neutral";
@@ -1474,6 +1484,18 @@
 
     document.getElementById("dk-actor-name").textContent = ov.actorId || "operator";
     document.getElementById("dk-actor-role").textContent = ov.actorRole || "VIEWER";
+    const grpEl = document.getElementById("dk-actor-groups");
+    if (grpEl) {
+      const grps = Array.isArray(ov.actorGroups) ? ov.actorGroups.filter(function (g) { return !String(g).startsWith("ROLE_"); }) : [];
+      grpEl.textContent = grps.length ? ("groups: " + grps.slice(0, 3).join(", ")) : "";
+    }
+    const rbacPill = document.getElementById("dk-rbac-pill");
+    if (rbacPill) rbacPill.hidden = !ov.topicRbacRestricted;
+    const alertBtn = document.getElementById("dk-test-alert-btn");
+    if (alertBtn) {
+      const canAlertTest = (ov.actorRole === "APPROVER" || ov.actorRole === "SYSTEM") && !!ov.alertsEnabled;
+      alertBtn.hidden = !canAlertTest;
+    }
     const podShort = ov.podId ? (ov.podId.length > 10 ? ov.podId.slice(-7) : ov.podId) : "pod";
     document.getElementById("dk-pod-chip").textContent = podShort;
 
@@ -1813,6 +1835,11 @@
     if (state.filterIngestedFrom) chips.push('<span class="dk-filter-chip dk-mono">from: ' + esc(state.filterIngestedFrom) + ' <button type="button" data-clear-filter="from" aria-label="Clear start time">×</button></span>');
     if (state.filterIngestedTo) chips.push('<span class="dk-filter-chip dk-mono">to: ' + esc(state.filterIngestedTo) + ' <button type="button" data-clear-filter="to" aria-label="Clear end time">×</button></span>');
 
+    const actorRole = state.overview ? state.overview.actorRole : "";
+    const canApprove = actorRole === "APPROVER" || actorRole === "SYSTEM";
+    const canOperate = canApprove || actorRole === "OPERATOR";
+    const allFilteredSelected = filtered.length > 0 && filtered.every(function (m) { return state.selectedMessageIds.has(m.id); });
+
     const rowsHtml = filtered.length
       ? filtered.map(function (m, idx) {
         const fmtLabel = m.payloadFormat === "CONFLUENT_SCHEMA_REGISTRY"
@@ -1821,7 +1848,9 @@
         const fmtTone = m.payloadFormat === "CONFLUENT_SCHEMA_REGISTRY" ? "warn" : (m.payloadFormat === "JSON" ? "ok" : "neutral");
         const sel = (state.inspected && state.inspected.summary && state.inspected.summary.id === m.id) ? " is-selected" : "";
         const kbf = (idx === state.kbIndex) ? " is-kb-focus" : "";
+        const checked = state.selectedMessageIds.has(m.id) ? " checked" : "";
         return '<tr class="' + (sel + kbf).trim() + '" data-inspect-id="' + esc(m.id) + '">'
+          + '<td><input type="checkbox" class="dk-bulk-check" data-bulk-id="' + esc(m.id) + '" aria-label="Select message ' + esc(shortId(m.id)) + '"' + checked + '></td>'
           + '<td>' + badgeHtml(m.status, statusTone(m.status), true) + '</td>'
           + '<td><div class="dk-mono"><strong>' + esc(m.dltTopic) + '</strong> <span class="dk-subtle">[' + m.dltPartition + ':' + m.dltOffset + ']</span></div>'
           + '<div class="dk-subtle dk-mono">orig ' + esc(m.originalTopic || "—") + (m.originalPartition != null ? (' [' + m.originalPartition + ':' + m.originalOffset + ']') : '') + (m.originalConsumerGroup ? (' · cg:' + esc(m.originalConsumerGroup)) : '') + '</div></td>'
@@ -1833,14 +1862,29 @@
           + '<td class="dk-td-actions"><button type="button" class="dk-btn dk-btn-sm" data-inspect-id="' + esc(m.id) + '">Inspect</button></td>'
           + '</tr>';
       }).join("")
-      : '<tr><td colspan="8" class="dk-chart-empty">No DLT messages match the current filters.</td></tr>';
+      : '<tr><td colspan="9" class="dk-chart-empty">No DLT messages match the current filters.</td></tr>';
+
+    const bulkBarHtml = (state.selectedMessageIds.size > 0 && canOperate)
+      ? '<div class="dk-toolbar">'
+        + '<div class="dk-toolbar-left">'
+        + '<span class="dk-badge dk-badge-info dk-mono">' + num(state.selectedMessageIds.size) + ' selected</span>'
+        + '<input type="text" id="bulk-reason-input" class="dk-input" placeholder="Audit reason / justification (required)">'
+        + '<button type="button" class="dk-btn dk-btn-danger dk-btn-sm" id="btn-bulk-discard">Bulk Discard (' + num(state.selectedMessageIds.size) + ')</button>'
+        + (canApprove
+          ? '<button type="button" class="dk-btn dk-btn-primary dk-btn-sm" id="btn-bulk-resolve-new">Bulk Resolve → NEW</button>'
+            + '<button type="button" class="dk-btn dk-btn-sm" id="btn-bulk-resolve-discard">Bulk Resolve → DISCARDED</button>'
+          : '')
+        + '</div>'
+        + '<div class="dk-toolbar-right"><button type="button" class="dk-btn dk-btn-ghost dk-btn-sm" id="btn-bulk-clear">Clear Selection</button></div>'
+        + '</div>'
+      : '';
 
     const csvParams = new URLSearchParams();
     if (state.filterTopic) csvParams.set("dltTopic", state.filterTopic);
     if (state.filterFingerprint) csvParams.set("fingerprint", state.filterFingerprint);
 
     return '<div class="dk-page-head">'
-      + '<div><h1 class="dk-page-title">Dead-Letter Messages</h1><p class="dk-page-sub">Click any row (or press j/k + Enter) to open the right-hand slide-over inspector drawer</p></div>'
+      + '<div><h1 class="dk-page-title">Dead-Letter Messages</h1><p class="dk-page-sub">Click any row (or press j/k + Enter) to inspect · select checkboxes for Merkle-audited bulk triage</p></div>'
       + '<div class="dk-page-actions">'
       + '<div class="dk-seg" role="group" aria-label="Table density">'
       + '<button type="button" class="dk-seg-btn' + (state.density !== "compact" ? " is-active" : "") + '" data-density-set="comfortable">Comfortable</button>'
@@ -1892,9 +1936,10 @@
       + '<button type="button" class="dk-btn dk-btn-sm" id="btn-apply-msg-filters">Apply Indexed Search</button>'
       + '</div>'
       + '</div>'
+      + bulkBarHtml
       + (chips.length ? ('<div class="dk-filter-chips">' + chips.join("") + '</div>') : '')
       + '<div class="dk-table-wrap"><table class="dk-table">'
-      + '<thead><tr><th>Status</th><th>DLT Coordinates &amp; Source</th><th>Payload Format</th><th>Category</th><th>Hops</th><th>Fence</th><th>Ingested</th><th class="dk-td-actions">Inspect</th></tr></thead>'
+      + '<thead><tr><th><input type="checkbox" id="dk-bulk-select-all" aria-label="Select all visible"' + (allFilteredSelected ? " checked" : "") + '></th><th>Status</th><th>DLT Coordinates &amp; Source</th><th>Payload Format</th><th>Category</th><th>Hops</th><th>Fence</th><th>Ingested</th><th class="dk-td-actions">Inspect</th></tr></thead>'
       + '<tbody>' + rowsHtml + '</tbody>'
       + '</table></div>'
       + '<div class="dk-pagination">'
@@ -1942,12 +1987,24 @@
     const cards = filtered.length
       ? filtered.map(function (p) {
         const isPending = p.status === "PENDING_APPROVAL";
-        const isRunning = p.status === "RUNNING";
+        const isRunning = p.status === "RUNNING" || p.status === "CANARY_RUNNING" || p.status === "CANARY_SOAKING";
         const isPaused = p.status === "PAUSED";
         const isBlastPaused = p.status === "PAUSED_BLAST_RADIUS";
         const isApproved = p.status === "APPROVED";
         const isSelf = actorId && p.createdBy && actorId === p.createdBy;
         const showStats = !isPending || p.totalClaimed > 0;
+        const hasCanary = (p.canaryCount || 0) > 0;
+        let canaryBadge = "";
+        if (hasCanary) {
+          if (p.canaryPassed) {
+            canaryBadge = badgeHtml("CANARY PASSED", "ok", true);
+          } else if (p.status === "CANARY_SOAKING" && p.canarySoakUntil) {
+            const remSec = Math.max(0, Math.ceil((new Date(p.canarySoakUntil).getTime() - Date.now()) / 1000));
+            canaryBadge = badgeHtml("SOAKING " + remSec + "s LEFT", "warn", true);
+          } else {
+            canaryBadge = badgeHtml("CANARY " + num(p.canaryCount) + " · SOAK " + num(p.canarySoakSeconds) + "s", "info", true);
+          }
+        }
         let actionBar = "";
         if (isPending) {
           if (isSelf) {
@@ -1994,10 +2051,14 @@
             + '</div>';
         } else if (isBlastPaused) {
           if (canApprove) {
+            const skipCanaryOpt = (hasCanary && !p.canaryPassed)
+              ? '<label class="dk-mono dk-subtle"><input type="checkbox" data-skip-canary-chk="' + esc(p.id) + '"> Skip Canary (Full Batch)</label>'
+              : '';
             actionBar = '<div class="dk-toolbar-flat">'
               + '<div class="dk-toolbar-left">'
               + '<input type="text" class="dk-input" data-resume-justification="' + esc(p.id) + '" placeholder="Approver root-cause justification (required)">'
-              + '<button type="button" class="dk-btn dk-btn-primary dk-btn-sm" data-plan-resume="' + esc(p.id) + '" data-plan-hash="' + esc(p.planSpecHash) + '" data-blast-resume="true">▶ Approver Resume (Reset Circuit)</button>'
+              + skipCanaryOpt
+              + '<button type="button" class="dk-btn dk-btn-primary dk-btn-sm" data-plan-resume="' + esc(p.id) + '" data-plan-hash="' + esc(p.planSpecHash) + '" data-blast-resume="true">▶ Approver Resume' + (hasCanary && !p.canaryPassed ? ' (Re-run Canary)' : ' (Reset Circuit)') + '</button>'
               + '</div>'
               + '<div class="dk-toolbar-right">'
               + '<button type="button" class="dk-btn dk-btn-danger dk-btn-sm" data-plan-cancel="' + esc(p.id) + '">× Cancel</button>'
@@ -2033,6 +2094,7 @@
           + '<div class="dk-panel-head-left">'
           + badgeHtml(p.status, statusTone(p.status), true)
           + badgeHtml(p.orderingMode, "info", true)
+          + canaryBadge
           + '<strong>' + esc(p.name) + '</strong>'
           + '<span class="dk-muted dk-mono">→ ' + esc(p.targetTopic) + '</span>'
           + '<span class="dk-mono dk-subtle">(#' + esc(shortId(p.id)) + ')</span>'
@@ -2045,6 +2107,7 @@
           + '<div class="dk-panel-body">'
           + '<div class="dk-alert dk-alert-info dk-mono">'
           + '<strong>Spec Lock:</strong> hash=' + esc(shortHash(p.planSpecHash)) + ' · snapshot=' + num(p.snapshotCount) + ' eligible · rate=' + num(p.rateLimitPerSec) + '/s · max=' + num(p.maxRecords) + ' · stripes=' + num(p.stripeCount || 8)
+          + (hasCanary ? (' · canary=' + num(p.canaryCount) + '/' + num(p.canarySoakSeconds) + 's/maxErr:' + num(p.canaryMaxFailures)) : '')
           + (p.dltTopicFilter ? (' · dltTopic=' + esc(p.dltTopicFilter)) : '')
           + (p.fingerprintFilter ? (' · fp=' + esc(shortHash(p.fingerprintFilter))) : '')
           + (p.targetMessageId ? (' · msg=' + esc(shortId(p.targetMessageId))) : '')
@@ -2059,7 +2122,7 @@
       : '<section class="dk-panel"><div class="dk-chart-empty">No replay plans match filter "' + esc(state.planFilter) + '".</div></section>';
 
     return '<div class="dk-page-head">'
-      + '<div><h1 class="dk-page-title">Approval Queue</h1><p class="dk-page-sub">Four-eyes Maker-Checker governance across human operators and MCP agents · frozen planSpecHash TOCTOU defense</p></div>'
+      + '<div><h1 class="dk-page-title">Approval Queue</h1><p class="dk-page-sub">Four-eyes Maker-Checker governance &amp; Progressive Canary staging · frozen planSpecHash TOCTOU defense</p></div>'
       + '<div class="dk-page-actions">'
       + '<div class="dk-seg" role="group" aria-label="Filter plans">'
       + ['all', 'pending', 'completed', 'paused'].map(function (f) {
@@ -2079,17 +2142,17 @@
     )).filter(Boolean).sort();
 
     return '<div class="dk-page-head">'
-      + '<div><h1 class="dk-page-title">Draft Replay Plan</h1><p class="dk-page-sub">Freezes eligible snapshot count, stripe count, and SHA-256 planSpecHash before independent APPROVER sign-off</p></div>'
+      + '<div><h1 class="dk-page-title">Draft Replay Plan</h1><p class="dk-page-sub">Freezes eligible snapshot count, canary staging parameters, and SHA-256 planSpecHash before independent APPROVER sign-off</p></div>'
       + '<div class="dk-page-actions"><button type="button" class="dk-btn" data-nav="approvals">Back to Approval Queue</button></div>'
       + '</div>'
       + '<div class="dk-content">'
       + '<section class="dk-panel">'
-      + '<div class="dk-panel-head"><div><h2 class="dk-panel-title">Plan Specification</h2><p class="dk-panel-sub">Target topic is verified via AdminClient.describeTopics() — non-existent and *.dlt targets are fail-closed blocked</p></div><span class="dk-badge dk-badge-info dk-mono">RFC 7396 + Atomic Budget</span></div>'
+      + '<div class="dk-panel-head"><div><h2 class="dk-panel-title">Plan Specification</h2><p class="dk-panel-sub">Target topic is verified via AdminClient.describeTopics() — non-existent and *.dlt targets are fail-closed blocked</p></div><span class="dk-badge dk-badge-info dk-mono">RFC 7396 + Progressive Canary</span></div>'
       + '<form id="dk-draft-form" class="dk-panel-body">'
       + '<div class="dk-form-grid">'
       + '<div class="dk-field"><label for="dp-name">Plan Name</label><input id="dp-name" class="dk-input" required placeholder="Fix invalid TRL currency batch" value="' + esc(f.name) + '"></div>'
       + '<div class="dk-field"><label for="dp-target">Validated Target Topic</label><input id="dp-target" class="dk-input dk-mono" required placeholder="orders.events" value="' + esc(f.targetTopic) + '"><span class="dk-help-text">Must exist in Kafka and must not match DLT suffix patterns. Prefer a group-specific retry topic when multiple consumer groups share the main topic.</span></div>'
-      + '<div class="dk-field"><label for="dp-dlt">DLT Topic Filter (Optional)</label><select id="dp-dlt" class="dk-select dk-mono"><option value="">Any DLT topic</option>'
+      + '<div class="dk-field"><label for="dp-dlt">DLT Topic Filter (Required for Scoped RBAC)</label><select id="dp-dlt" class="dk-select dk-mono"><option value="">Any DLT topic</option>'
       + topics.map(function (t) { return '<option value="' + esc(t) + '"' + (f.dltTopicFilter === t ? ' selected' : '') + '>' + esc(t) + '</option>'; }).join("")
       + '</select></div>'
       + '<div class="dk-field"><label for="dp-fp">Fingerprint Filter (Optional)</label><input id="dp-fp" class="dk-input dk-mono" placeholder="Leave blank for all matching records" value="' + esc(f.fingerprintFilter) + '"></div>'
@@ -2107,9 +2170,15 @@
       + '<input id="dp-rate" type="number" min="1" max="50000" class="dk-input dk-mono" value="' + esc(f.rateLimitPerSec) + '" aria-label="Rate limit">'
       + '<input id="dp-max" type="number" min="1" max="100000" class="dk-input dk-mono" value="' + esc(f.maxRecords) + '" aria-label="Max records">'
       + '</div></div>'
+      + '<div class="dk-field dk-field-full"><label for="dp-canary-count">Progressive Canary Stage (Optional — 0 disables canary)</label>'
+      + '<div class="dk-grid">'
+      + '<div class="dk-span-4"><input id="dp-canary-count" type="number" min="0" max="10000" class="dk-input dk-mono" value="' + esc(f.canaryCount || 0) + '" placeholder="Canary count (e.g. 5)" aria-label="Canary count"><span class="dk-help-text">Canary batch size</span></div>'
+      + '<div class="dk-span-4"><input id="dp-canary-soak" type="number" min="0" max="86400" class="dk-input dk-mono" value="' + esc(f.canarySoakSeconds || 0) + '" placeholder="Soak seconds (e.g. 30)" aria-label="Canary soak seconds"><span class="dk-help-text">Soak window (seconds)</span></div>'
+      + '<div class="dk-span-4"><input id="dp-canary-max-err" type="number" min="0" max="100" class="dk-input dk-mono" value="' + esc(f.canaryMaxFailures || 0) + '" placeholder="Max failures (0 = zero tolerance)" aria-label="Canary max failures"><span class="dk-help-text">Max canary errors (0 = strict)</span></div>'
+      + '</div></div>'
       + '<div class="dk-field dk-field-full"><label for="dp-patch">RFC 7396 JSON Merge Patch (Optional — JSON payloads only)</label>'
       + '<textarea id="dp-patch" class="dk-textarea dk-mono" placeholder=\'{"currency": "TRY"}\'>' + esc(f.payloadPatchJson) + '</textarea>'
-      + '<span class="dk-help-text">Binary Confluent 0x00 Avro/Protobuf records are automatically rejected as NOT_PATCHABLE to prevent byte corruption.</span></div>'
+      + '<span class="dk-help-text">Binary Confluent 0x00 / Apicurio Avro &amp; Protobuf records are automatically rejected as NOT_PATCHABLE to prevent byte corruption.</span></div>'
       + '</div>'
       + '<div class="dk-form-actions">'
       + '<span class="dk-subtle dk-mono">Four-eyes policy: creator cannot self-approve this plan.</span>'
@@ -2226,10 +2295,42 @@
         ? '<div class="dk-alert dk-alert-warn"><strong>Fan-Out Safety Hint:</strong> Failed in consumer group <code class="dk-code">' + esc(s.originalConsumerGroup) + '</code>. If multiple consumer groups share <code class="dk-code">' + esc(s.originalTopic || "the main topic") + '</code>, prefer replaying to a dedicated retry topic rather than the shared main topic.</div>'
         : '';
 
+      const schema = m.schemaInspection || null;
+      let schemaHtml = "";
+      if (schema) {
+        const driftBadge = schema.breakingDrift
+          ? badgeHtml("BREAKING DRIFT", "danger", true)
+          : (schema.drifted ? badgeHtml("NON-BREAKING DRIFT", "warn", true) : badgeHtml("SCHEMA IN SYNC", "ok", true));
+        const metaLine = esc(schema.registryType) + " · " + esc(schema.schemaType) + " #" + esc(schema.schemaId)
+          + (schema.subject ? (" · " + esc(schema.subject)) : "")
+          + (schema.version != null ? (" v" + esc(schema.version)) : "")
+          + (schema.latestVersion != null ? (" → latest v" + esc(schema.latestVersion)) : "");
+        const diagList = (schema.driftDiagnostics && schema.driftDiagnostics.length)
+          ? '<div class="dk-mono">' + schema.driftDiagnostics.map(function (d) { return '· ' + esc(d); }).join("<br>") + '</div>'
+          : '';
+        const warnLine = schema.decodeWarning
+          ? '<div class="dk-mono dk-subtle">Warning: ' + esc(schema.decodeWarning) + '</div>'
+          : '';
+        schemaHtml = '<div class="dk-alert ' + (schema.breakingDrift ? 'dk-alert-danger' : (schema.drifted ? 'dk-alert-warn' : 'dk-alert-ok')) + '">'
+          + '<div class="dk-toolbar-left">' + driftBadge + '<span class="dk-mono">' + metaLine + '</span></div>'
+          + diagList + warnLine + '</div>';
+      }
+
+      const hasDecodedJson = !!(schema && schema.decodedJson);
+      const showDecoded = hasDecodedJson && state.payloadViewMode !== "raw";
+      const previewText = showDecoded ? schema.decodedJson : (m.payloadPreview || "<empty>");
+      const previewToggle = hasDecodedJson
+        ? '<div class="dk-seg" role="group" aria-label="Payload view">'
+          + '<button type="button" class="dk-seg-btn' + (showDecoded ? ' is-active' : '') + '" data-payload-mode="decoded">Decoded JSON' + (m.piiRedacted ? ' (Redacted)' : '') + '</button>'
+          + '<button type="button" class="dk-seg-btn' + (!showDecoded ? ' is-active' : '') + '" data-payload-mode="raw">Raw Hex</button>'
+          + '</div>'
+        : '<span class="dk-mono dk-subtle">' + esc(m.payloadFormat) + '</span>';
+
       body.innerHTML = '<div class="dk-drawer-sec">'
         + '<div class="dk-toolbar-left">' + piiBar + fmtBadge
         + (m.piiRedacted ? '<button type="button" class="dk-btn dk-btn-sm" id="btn-unmask-pii">Unmask PII (Approver)</button>' : '')
         + '</div>'
+        + schemaHtml
         + errorBanner
         + fanOutHint
         + (m.recommendation ? '<div class="dk-alert dk-alert-info"><strong>Triage Guidance:</strong> ' + esc(m.recommendation) + '</div>' : '')
@@ -2240,8 +2341,8 @@
         }).join("")
         + '</div>'
         + '<div class="dk-drawer-sec">'
-        + '<div class="dk-kpi-top"><span>Payload Preview</span><span class="dk-mono dk-subtle">' + esc(m.payloadFormat) + '</span></div>'
-        + '<pre class="dk-pre dk-mono">' + esc(m.payloadPreview || "<empty>") + '</pre>'
+        + '<div class="dk-kpi-top"><span>Payload Preview</span>' + previewToggle + '</div>'
+        + '<pre class="dk-pre dk-mono">' + esc(previewText) + '</pre>'
         + '</div>';
     } else if (state.drawerTab === "patch") {
       const guardHtml = !m.patchable
@@ -2289,8 +2390,8 @@
         + '<div class="dk-panel-body">'
         + '<div class="dk-field"><label for="dr-tier">Verification Tier</label>'
         + '<select id="dr-tier" class="dk-select dk-mono">'
-        + '<option value="TIER_1_VALIDATE"' + (state.dryRunTier === "TIER_1_VALIDATE" ? ' selected' : '') + '>TIER_1_VALIDATE (Deserialization, Patch &amp; Size)</option>'
-        + '<option value="TIER_2_SPI_REPLAY"' + (state.dryRunTier === "TIER_2_SPI_REPLAY" ? ' selected' : '') + '>TIER_2_SPI_REPLAY (Host DltDryRunVerifier SPI)</option>'
+        + '<option value="TIER_1_VALIDATE"' + (state.dryRunTier === "TIER_1_VALIDATE" ? ' selected' : '') + '>TIER_1_VALIDATE (Schema Registry, Deserialization &amp; Patch)</option>'
+        + '<option value="TIER_2_HANDLER_SPI"' + (state.dryRunTier === "TIER_2_HANDLER_SPI" ? ' selected' : '') + '>TIER_2_HANDLER_SPI (Host DltDryRunHandler SPI)</option>'
         + '<option value="TIER_3_CANARY"' + (state.dryRunTier === "TIER_3_CANARY" ? ' selected' : '') + '>TIER_3_CANARY (Publish to Isolated Canary Topic)</option>'
         + '</select></div>'
         + '<div class="dk-field"><label for="dr-target">Target / Canary Topic (Optional)</label>'
@@ -2411,6 +2512,9 @@
 
   /* Global Delegated Event Handlers (Zero inline on* handlers) */
   document.addEventListener("click", async function (ev) {
+    if (ev.target && ev.target.tagName === "INPUT" && ev.target.type === "checkbox") {
+      return; // Handled cleanly by delegated change listener without triggering row inspect
+    }
     const target = ev.target.closest("button, a, tr");
     if (!target) return;
 
@@ -2422,6 +2526,15 @@
     }
     if (target.id === "dk-theme-toggle") { toggleTheme(); return; }
     if (target.id === "dk-refresh-btn") { loadAll(); toast("Refreshed control-plane state", "ok"); return; }
+    if (target.id === "dk-test-alert-btn") {
+      try {
+        const res = await api("/alerts/test", { method: "POST", body: "{}" });
+        const deliveries = res.deliveries || [];
+        const okCount = deliveries.filter(function (d) { return d.delivered; }).length;
+        toast("Test alert sent (" + okCount + "/" + deliveries.length + " channels delivered)", okCount === deliveries.length ? "ok" : "warn");
+      } catch (e) { toast(e.message, "danger"); }
+      return;
+    }
     if (target.id === "dk-cmdk-open") { openCmdk(); return; }
     if (target.id === "dk-cmdk-close") { closeCmdk(); return; }
     if (target.id === "dk-keys-open") { document.getElementById("dk-keys-backdrop").hidden = false; return; }
@@ -2494,6 +2607,44 @@
       loadMessages(null);
       return;
     }
+    if (target.id === "btn-bulk-clear") {
+      state.selectedMessageIds.clear();
+      renderView();
+      return;
+    }
+    if (target.id === "btn-bulk-discard") {
+      const reasonEl = document.getElementById("bulk-reason-input");
+      const reason = reasonEl ? reasonEl.value.trim() : "";
+      if (!reason) { toast("Audit reason is required for bulk discard", "danger"); return; }
+      try {
+        const ids = Array.from(state.selectedMessageIds);
+        const res = await api("/messages/bulk-discard", {
+          method: "POST",
+          body: JSON.stringify({ messageIds: ids, reason: reason })
+        });
+        state.selectedMessageIds.clear();
+        toast("Bulk discarded " + num(res.updatedCount) + " record(s) · merkle " + shortHash(res.merkleRoot), "ok");
+        loadAll();
+      } catch (e) { toast(e.message, "danger"); }
+      return;
+    }
+    if (target.id === "btn-bulk-resolve-new" || target.id === "btn-bulk-resolve-discard") {
+      const reasonEl = document.getElementById("bulk-reason-input");
+      const justification = reasonEl ? reasonEl.value.trim() : "";
+      if (!justification) { toast("Approver justification is required for bulk resolve", "danger"); return; }
+      const targetStatus = target.id === "btn-bulk-resolve-new" ? "NEW" : "DISCARDED";
+      try {
+        const ids = Array.from(state.selectedMessageIds);
+        const res = await api("/messages/bulk-resolve", {
+          method: "POST",
+          body: JSON.stringify({ messageIds: ids, targetStatus: targetStatus, justification: justification })
+        });
+        state.selectedMessageIds.clear();
+        toast("Bulk resolved " + num(res.updatedCount) + " record(s) → " + targetStatus + " · merkle " + shortHash(res.merkleRoot), "ok");
+        loadAll();
+      } catch (e) { toast(e.message, "danger"); }
+      return;
+    }
     if (target.hasAttribute("data-density-set")) {
       state.density = target.getAttribute("data-density-set");
       try { localStorage.setItem("dlt_deck_density", state.density); } catch (_) {}
@@ -2516,6 +2667,11 @@
       state.draftForm.targetTopic = sample ? (sample.originalTopic || "") : "";
       state.draftForm.name = state.filterTopic ? ("Replay " + state.filterTopic) : "Filtered DLT Replay";
       switchView("draft");
+      return;
+    }
+    if (target.hasAttribute("data-payload-mode")) {
+      state.payloadViewMode = target.getAttribute("data-payload-mode");
+      renderDrawer();
       return;
     }
     if (target.hasAttribute("data-inspect-id")) {
@@ -2685,15 +2841,22 @@
       const hash = target.getAttribute("data-plan-hash");
       const isBlast = target.getAttribute("data-blast-resume") === "true";
       const inp = document.querySelector('[data-resume-justification="' + pid + '"]');
+      const skipChk = document.querySelector('[data-skip-canary-chk="' + pid + '"]');
+      const skipCanary = !!(skipChk && skipChk.checked);
       const justification = (inp && inp.value.trim()) ? inp.value.trim() : (isBlast ? "" : "Resumed via Approval Queue");
-      if (isBlast && !justification) {
-        toast("Approver root-cause justification is required to resume a PAUSED_BLAST_RADIUS plan", "danger");
+      if ((isBlast || skipCanary) && !justification) {
+        toast("Approver root-cause justification is required to resume a PAUSED_BLAST_RADIUS plan or skip canary", "danger");
         return;
       }
       try {
         const res = await api("/plans/" + encodeURIComponent(pid) + "/resume", {
           method: "POST",
-          body: JSON.stringify({ expectedSpecHash: hash, justification: justification, executeAsync: false })
+          body: JSON.stringify({
+            expectedSpecHash: hash,
+            justification: justification,
+            executeAsync: false,
+            skipCanary: skipCanary
+          })
         });
         toast("Plan resumed → " + res.status + " (" + num(res.totalPublished) + " published)", "ok");
         loadAll();
@@ -2758,6 +2921,27 @@
   });
 
   document.addEventListener("change", function (ev) {
+    if (ev.target.id === "dk-bulk-select-all") {
+      const checked = ev.target.checked;
+      document.querySelectorAll(".dk-bulk-check[data-bulk-id]").forEach(function (cb) {
+        const id = cb.getAttribute("data-bulk-id");
+        if (id) {
+          if (checked) state.selectedMessageIds.add(id);
+          else state.selectedMessageIds.delete(id);
+        }
+      });
+      renderView();
+      return;
+    }
+    if (ev.target.classList && ev.target.classList.contains("dk-bulk-check")) {
+      const id = ev.target.getAttribute("data-bulk-id");
+      if (id) {
+        if (ev.target.checked) state.selectedMessageIds.add(id);
+        else state.selectedMessageIds.delete(id);
+      }
+      renderView();
+      return;
+    }
     if (ev.target.id === "msg-topic-select") {
       state.filterTopic = ev.target.value;
       loadMessages(null);
@@ -2775,6 +2959,9 @@
     const targetMsgIdVal = document.getElementById("dp-target-msg-id").value.trim();
     const msgKeyVal = document.getElementById("dp-msg-key").value.trim();
     const keyFpVal = document.getElementById("dp-key-fp").value.trim();
+    const canaryCountVal = Number(document.getElementById("dp-canary-count").value || 0);
+    const canarySoakVal = Number(document.getElementById("dp-canary-soak").value || 0);
+    const canaryMaxErrVal = Number(document.getElementById("dp-canary-max-err").value || 0);
     const payload = {
       name: document.getElementById("dp-name").value.trim(),
       targetTopic: document.getElementById("dp-target").value.trim(),
@@ -2786,6 +2973,9 @@
       orderingMode: document.getElementById("dp-order").value,
       rateLimitPerSec: Number(document.getElementById("dp-rate").value || 100),
       maxRecords: Number(document.getElementById("dp-max").value || 200),
+      canaryCount: canaryCountVal > 0 ? canaryCountVal : 0,
+      canarySoakSeconds: canaryCountVal > 0 ? canarySoakVal : 0,
+      canaryMaxFailures: canaryCountVal > 0 ? canaryMaxErrVal : 0,
       payloadPatchJson: document.getElementById("dp-patch").value.trim() || null
     };
     try {
@@ -2796,6 +2986,9 @@
       state.draftForm.targetMessageId = "";
       state.draftForm.messageKeyFilter = "";
       state.draftForm.keyFingerprintFilter = "";
+      state.draftForm.canaryCount = 0;
+      state.draftForm.canarySoakSeconds = 0;
+      state.draftForm.canaryMaxFailures = 0;
       state.view = "approvals";
       await loadAll();
     } catch (e) {
@@ -2842,7 +3035,7 @@
     }
   });
 
-  // Live SSE Overview Subscription
+  // Live SSE Overview / RBAC-Scoped Refresh Subscription
   function connectSse() {
     if (typeof EventSource === "undefined") return;
     try {
@@ -2855,6 +3048,11 @@
             renderView();
           }
         } catch (_) {}
+      });
+      es.addEventListener("refresh", function () {
+        if (!state.drawerOpen) {
+          loadAll();
+        }
       });
       es.onerror = function () {
         es.close();

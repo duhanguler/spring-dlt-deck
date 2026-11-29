@@ -13,7 +13,7 @@
 
     <groupId>io.github.duhanguler</groupId>
     <artifactId>spring-dlt-deck-parent</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
     <packaging>pom</packaging>
 
     <name>spring-dlt-deck</name>
@@ -40,7 +40,7 @@
         <connection>scm:git:https://github.com/duhanguler/spring-dlt-deck.git</connection>
         <developerConnection>scm:git:https://github.com/duhanguler/spring-dlt-deck.git</developerConnection>
         <url>https://github.com/duhanguler/spring-dlt-deck</url>
-        <tag>v0.2.0</tag>
+        <tag>v0.3.0</tag>
     </scm>
 
     <modules>
@@ -48,6 +48,7 @@
         <module>dlt-deck-core</module>
         <module>dlt-deck-storage-jdbc</module>
         <module>dlt-deck-storage-redis</module>
+        <module>dlt-deck-schema-registry</module>
         <module>dlt-deck-spring-boot-starter</module>
         <module>dlt-deck-mcp</module>
         <module>dlt-deck-test-support</module>
@@ -69,6 +70,8 @@
         <jqwik.version>1.10.2</jqwik.version>
         <jmh.version>1.37</jmh.version>
         <testcontainers.version>2.0.5</testcontainers.version>
+        <avro.version>1.12.0</avro.version>
+        <protobuf.version>4.29.3</protobuf.version>
 
         <spotless-maven-plugin.version>3.12.0</spotless-maven-plugin.version>
         <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
@@ -94,6 +97,11 @@
             <dependency>
                 <groupId>io.github.duhanguler</groupId>
                 <artifactId>dlt-deck-storage-redis</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.duhanguler</groupId>
+                <artifactId>dlt-deck-schema-registry</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

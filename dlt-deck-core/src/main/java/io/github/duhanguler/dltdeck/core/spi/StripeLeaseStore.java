@@ -25,6 +25,10 @@ public interface StripeLeaseStore {
 
     int resumePausedStripes(UUID planId);
 
+    default int resetAllStripesToPending(UUID planId) {
+        return resumePausedStripes(planId);
+    }
+
     boolean hasWorkableStripes(UUID planId, Instant now);
 
     List<PlanStripeLease> findStripes(UUID planId);

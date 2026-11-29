@@ -88,8 +88,7 @@ public final class DltDeckSseBroadcaster implements SmartLifecycle {
                     sse.onError(ex -> closeSession(session, false));
 
                     try {
-                        String payload = privateJsonMapper.writeValueAsString(controlPlaneService.cachedOverview());
-                        session.sendOverview(payload);
+                        sendCurrentPayload(session);
                     } catch (Exception ex) {
                         closeSession(session, false);
                         try {
@@ -103,7 +102,7 @@ public final class DltDeckSseBroadcaster implements SmartLifecycle {
     }
 
     /**
-     * Triggers an asynchronous coalesced overview push to all active browser clients.
+     * Triggers an asynchronous coalesced overview/refresh push to all active browser clients.
      */
     public void notifyStateChanged() {
         if (sessions.isEmpty()) {
@@ -122,24 +121,38 @@ public final class DltDeckSseBroadcaster implements SmartLifecycle {
     }
 
     /**
-     * Immediately pushes a fresh cached overview snapshot to every active SSE client.
+     * Immediately pushes a fresh overview snapshot (or lightweight refresh event when Topic RBAC is active)
+     * to every active SSE client.
      */
     public void broadcastOverviewNow() {
         if (sessions.isEmpty()) {
             return;
         }
+        boolean refreshOnly = controlPlaneService.isTopicRbacRestricted();
+        String eventName = refreshOnly ? "refresh" : "overview";
         String payload;
         try {
-            payload = privateJsonMapper.writeValueAsString(controlPlaneService.cachedOverview());
+            payload = refreshOnly
+                    ? "{\"event\":\"refresh\",\"at\":\"" + java.time.Instant.now() + "\"}"
+                    : privateJsonMapper.writeValueAsString(controlPlaneService.cachedOverview());
         } catch (Exception ex) {
-            log.debug("Failed to serialize SSE overview payload: {}", ex.getMessage());
+            log.debug("Failed to serialize SSE payload: {}", ex.getMessage());
             return;
         }
         for (ClientSession session : sessions) {
-            if (!session.sendOverview(payload)) {
+            if (!session.sendEvent(eventName, payload)) {
                 closeSession(session, false);
             }
         }
+    }
+
+    private void sendCurrentPayload(ClientSession session) throws Exception {
+        boolean refreshOnly = controlPlaneService.isTopicRbacRestricted();
+        String eventName = refreshOnly ? "refresh" : "overview";
+        String payload = refreshOnly
+                ? "{\"event\":\"refresh\",\"at\":\"" + java.time.Instant.now() + "\"}"
+                : privateJsonMapper.writeValueAsString(controlPlaneService.cachedOverview());
+        session.sendEvent(eventName, payload);
     }
 
     public int activeClientCount() {
@@ -212,7 +225,7 @@ public final class DltDeckSseBroadcaster implements SmartLifecycle {
             this.builder = builder;
         }
 
-        private boolean sendOverview(String jsonPayload) {
+        private boolean sendEvent(String eventName, String jsonPayload) {
             if (closed.get()) {
                 return false;
             }
@@ -221,7 +234,7 @@ public final class DltDeckSseBroadcaster implements SmartLifecycle {
                 if (closed.get()) {
                     return false;
                 }
-                builder.event("overview").data(jsonPayload);
+                builder.event(eventName).data(jsonPayload);
                 return true;
             } catch (IOException | IllegalStateException ex) {
                 return false;

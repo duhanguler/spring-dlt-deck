@@ -17,6 +17,8 @@ public class DltDeckMcpProperties {
     private @Nullable String apiToken;
     private String requiredRole = "DLT_MCP";
     private List<String> allowedOrigins = new ArrayList<>();
+    private List<String> allowedTopics = new ArrayList<>();
+    private List<String> groups = new ArrayList<>();
 
     public boolean isEnabled() {
         return enabled;
@@ -63,5 +65,21 @@ public class DltDeckMcpProperties {
 
     public void setAllowedOrigins(List<String> allowedOrigins) {
         this.allowedOrigins = allowedOrigins;
+    }
+
+    public List<String> getAllowedTopics() {
+        return allowedTopics;
+    }
+
+    public void setAllowedTopics(List<String> allowedTopics) {
+        this.allowedTopics = allowedTopics;
+    }
+
+    public List<String> getGroups() {
+        return groups;
+    }
+
+    public void setGroups(List<String> groups) {
+        this.groups = groups;
     }
 }

@@ -88,6 +88,8 @@ public class DltDeckWebAutoConfiguration {
                         .andRoute(GET("/api/clusters"), handler::listClusters)
                         .andRoute(GET("/api/messages"), handler::listMessages)
                         .andRoute(GET("/api/messages/export.csv"), handler::exportCsv)
+                        .andRoute(POST("/api/messages/bulk-discard"), handler::bulkDiscard)
+                        .andRoute(POST("/api/messages/bulk-resolve"), handler::bulkResolve)
                         .andRoute(GET("/api/messages/{id}"), handler::inspectMessage)
                         .andRoute(POST("/api/messages/{id}/patch-preview"), handler::previewPatch)
                         .andRoute(POST("/api/messages/{id}/dry-run"), handler::dryRun)
@@ -101,6 +103,7 @@ public class DltDeckWebAutoConfiguration {
                         .andRoute(POST("/api/plans/{id}/pause"), handler::pausePlan)
                         .andRoute(POST("/api/plans/{id}/resume"), handler::resumePlan)
                         .andRoute(POST("/api/plans/{id}/cancel"), handler::cancelPlan)
+                        .andRoute(POST("/api/alerts/test"), handler::sendTestAlert)
                         .andRoute(GET("/api/audit"), handler::listAudit)
                         .andRoute(GET("/api/audit/verify"), handler::verifyAudit));
     }

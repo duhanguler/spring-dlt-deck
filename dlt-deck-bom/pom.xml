@@ -7,7 +7,7 @@
     <parent>
         <groupId>io.github.duhanguler</groupId>
         <artifactId>spring-dlt-deck-parent</artifactId>
-        <version>0.2.0</version>
+        <version>0.3.0</version>
     </parent>
 
     <artifactId>dlt-deck-bom</artifactId>
@@ -30,6 +30,11 @@
             <dependency>
                 <groupId>io.github.duhanguler</groupId>
                 <artifactId>dlt-deck-storage-redis</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.duhanguler</groupId>
+                <artifactId>dlt-deck-schema-registry</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

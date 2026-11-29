@@ -9,6 +9,8 @@ import io.github.duhanguler.dltdeck.core.model.KeysetPage;
 import io.github.duhanguler.dltdeck.core.model.MessageAggregateStats;
 import io.github.duhanguler.dltdeck.core.model.MessageSearchCriteria;
 import io.github.duhanguler.dltdeck.core.model.ReplayPlan;
+import io.github.duhanguler.dltdeck.core.model.SchemaInspectionResult;
+import io.github.duhanguler.dltdeck.starter.alert.AsyncDeduplicatingAlertDispatcher;
 import io.github.duhanguler.dltdeck.starter.service.DltDeckControlPlaneService;
 import io.github.duhanguler.dltdeck.starter.web.DltDeckWebHandler;
 import org.jspecify.annotations.Nullable;
@@ -35,19 +37,27 @@ public final class DltDeckRuntimeHints implements RuntimeHintsRegistrar {
             MessageAggregateStats.class,
             MessageSearchCriteria.class,
             ReplayPlan.class,
+            SchemaInspectionResult.class,
             DryRunOutcome.class,
             AuditEntry.class,
             AuditChainVerification.class,
             DltDeckControlPlaneService.OverviewSnapshot.class,
             DltDeckControlPlaneService.InspectedMessage.class,
             DltDeckControlPlaneService.DraftPlanRequest.class,
+            DltDeckControlPlaneService.BulkDiscardRequest.class,
+            DltDeckControlPlaneService.BulkResolveRequest.class,
+            DltDeckControlPlaneService.BulkActionResult.class,
+            DltDeckControlPlaneService.TestAlertResult.class,
+            AsyncDeduplicatingAlertDispatcher.DeliveryResult.class,
             DltDeckWebHandler.PatchPreviewBody.class,
             DltDeckWebHandler.DryRunBody.class,
             DltDeckWebHandler.ReasonBody.class,
             DltDeckWebHandler.ResolveBody.class,
             DltDeckWebHandler.DraftPlanBody.class,
             DltDeckWebHandler.ApprovePlanBody.class,
-            DltDeckWebHandler.ResumePlanBody.class
+            DltDeckWebHandler.ResumePlanBody.class,
+            DltDeckWebHandler.BulkDiscardBody.class,
+            DltDeckWebHandler.BulkResolveBody.class
         };
         for (Class<?> type : jsonTypes) {
             hints.reflection().registerType(type, MemberCategory.INVOKE_PUBLIC_CONSTRUCTORS, MemberCategory.INVOKE_PUBLIC_METHODS);

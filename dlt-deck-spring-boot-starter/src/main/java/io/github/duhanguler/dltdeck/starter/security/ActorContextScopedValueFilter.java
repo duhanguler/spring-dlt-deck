@@ -8,16 +8,15 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
-import java.util.Collection;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.security.core.Authentication;
-import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
- * Binds the authenticated Spring Security principal into Java 25 final {@link ScopedValue}
- * ({@link ActorContext#CURRENT}) for the duration of every {@code spring-dlt-deck} HTTP request.
+ * Binds the authenticated Spring Security principal (HTTP Basic, OIDC, OAuth2, or JWT) into Java 25 final
+ * {@link ScopedValue} ({@link ActorContext#CURRENT}) including normalized group memberships for topic-scoped RBAC.
  */
 public final class ActorContextScopedValueFilter extends OncePerRequestFilter {
 
@@ -57,40 +56,10 @@ public final class ActorContextScopedValueFilter extends OncePerRequestFilter {
             corrId = UUID.randomUUID().toString();
         }
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth == null || !auth.isAuthenticated() || "anonymousUser".equals(auth.getName())) {
-            return new ActorContext("anonymous", ActorRole.VIEWER, corrId);
+        if (!OAuth2ClaimExtractor.isAuthenticatedNonAnonymous(auth) || auth == null) {
+            return new ActorContext("anonymous", ActorRole.VIEWER, corrId, Set.of());
         }
-        ActorRole role = mapRole(auth.getAuthorities());
-        return new ActorContext(auth.getName(), role, corrId);
-    }
-
-    private ActorRole mapRole(Collection<? extends GrantedAuthority> authorities) {
-        String approverRole = normalizeRole(properties.getSecurity().getApproverRole(), "DLT_APPROVER");
-        String operatorRole = normalizeRole(properties.getSecurity().getOperatorRole(), "DLT_OPERATOR");
-
-        boolean hasApprover = false;
-        boolean hasOperator = false;
-        for (GrantedAuthority ga : authorities) {
-            String name = ga.getAuthority();
-            if (name == null) {
-                continue;
-            }
-            if (name.equals(approverRole) || name.equals("ROLE_" + approverRole) || name.equals("ROLE_ADMIN")) {
-                hasApprover = true;
-            } else if (name.equals(operatorRole) || name.equals("ROLE_" + operatorRole)) {
-                hasOperator = true;
-            }
-        }
-        if (hasApprover) {
-            return ActorRole.APPROVER;
-        }
-        if (hasOperator) {
-            return ActorRole.OPERATOR;
-        }
-        return ActorRole.VIEWER;
-    }
-
-    private static String normalizeRole(@org.jspecify.annotations.Nullable String configured, String fallback) {
-        return (configured == null || configured.isBlank()) ? fallback : configured.trim();
+        OAuth2ClaimExtractor.ExtractedIdentity identity = OAuth2ClaimExtractor.extract(auth, properties);
+        return new ActorContext(identity.username(), identity.role(), corrId, identity.groups());
     }
 }

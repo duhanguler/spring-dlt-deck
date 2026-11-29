@@ -284,6 +284,15 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
 
     @Override
     public List<FingerprintCluster> listClusters(@Nullable String dltTopic, int limit) {
+        return listClusters(dltTopic, null, limit);
+    }
+
+    @Override
+    public List<FingerprintCluster> listClusters(
+            @Nullable String dltTopic, @Nullable Set<String> allowedTopics, int limit) {
+        if (allowedTopics != null && allowedTopics.isEmpty()) {
+            return List.of();
+        }
         int safeLimit = Math.clamp(limit, 1, 200);
         StringBuilder sql = new StringBuilder("""
                 SELECT f.fingerprint, f.exception_fqcn, f.root_cause_fqcn, f.sample_message,
@@ -293,11 +302,16 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                        SUM(CASE WHEN m.status IN ('NEW', 'FAILED_PUBLISH') THEN 1 ELSE 0 END) AS new_count
                 FROM dlt_deck_fingerprints f
                 JOIN dlt_deck_messages m ON m.fingerprint = f.fingerprint
+                WHERE 1=1
                 """);
         Map<String, Object> params = new LinkedHashMap<>();
         if (dltTopic != null && !dltTopic.isBlank()) {
-            sql.append(" WHERE m.dlt_topic = :dltTopic ");
+            sql.append(" AND m.dlt_topic = :dltTopic ");
             params.put("dltTopic", dltTopic);
+        }
+        if (allowedTopics != null) {
+            sql.append(" AND m.dlt_topic IN (:allowedTopics) ");
+            params.put("allowedTopics", List.copyOf(allowedTopics));
         }
         sql.append("""
                 GROUP BY f.fingerprint, f.exception_fqcn, f.root_cause_fqcn, f.sample_message,
@@ -322,12 +336,24 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
             @Nullable MessageStatus status,
             @Nullable String cursor,
             int limit) {
-        return searchMessages(MessageSearchCriteria.basic(dltTopic, fingerprint, status), cursor, limit);
+        return searchMessages(MessageSearchCriteria.basic(dltTopic, fingerprint, status), null, cursor, limit);
     }
 
     @Override
     public KeysetPage<DltMessageSummary> searchMessages(
             MessageSearchCriteria criteria, @Nullable String cursor, int limit) {
+        return searchMessages(criteria, null, cursor, limit);
+    }
+
+    @Override
+    public KeysetPage<DltMessageSummary> searchMessages(
+            MessageSearchCriteria criteria,
+            @Nullable Set<String> allowedTopics,
+            @Nullable String cursor,
+            int limit) {
+        if (allowedTopics != null && allowedTopics.isEmpty()) {
+            return new KeysetPage<>(List.of(), null, false);
+        }
         int safeLimit = Math.clamp(limit, 1, 200);
         StringBuilder sql = new StringBuilder("SELECT * FROM dlt_deck_messages WHERE 1=1");
         Map<String, Object> params = new LinkedHashMap<>();
@@ -335,6 +361,10 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
         if (criteria.dltTopic() != null && !criteria.dltTopic().isBlank()) {
             sql.append(" AND dlt_topic = :dltTopic");
             params.put("dltTopic", criteria.dltTopic());
+        }
+        if (allowedTopics != null) {
+            sql.append(" AND dlt_topic IN (:allowedTopics)");
+            params.put("allowedTopics", List.copyOf(allowedTopics));
         }
         if (criteria.fingerprint() != null && !criteria.fingerprint().isBlank()) {
             sql.append(" AND fingerprint = :fingerprint");
@@ -397,7 +427,34 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
     }
 
     @Override
+    public Set<String> listDistinctTopics() {
+        List<@Nullable String> raw = jdbcClient
+                .sql("SELECT DISTINCT dlt_topic FROM dlt_deck_messages ORDER BY dlt_topic ASC")
+                .query(String.class)
+                .list();
+        Set<String> result = new java.util.LinkedHashSet<>();
+        for (String topic : raw) {
+            if (topic != null && !topic.isBlank()) {
+                result.add(topic);
+            }
+        }
+        return Set.copyOf(result);
+    }
+
+    @Override
     public MessageAggregateStats aggregateStats() {
+        return aggregateStatsInternal(null);
+    }
+
+    @Override
+    public MessageAggregateStats aggregateStatsForTopics(Set<String> allowedTopics) {
+        if (allowedTopics.isEmpty()) {
+            return MessageAggregateStats.empty();
+        }
+        return aggregateStatsInternal(allowedTopics);
+    }
+
+    private MessageAggregateStats aggregateStatsInternal(@Nullable Set<String> allowedTopics) {
         String sql = """
                 SELECT COUNT(*) AS total_count,
                        COALESCE(SUM(CASE WHEN status IN ('NEW', 'FAILED_PUBLISH') THEN 1 ELSE 0 END), 0) AS actionable_count,
@@ -408,10 +465,12 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                        MIN(CASE WHEN status IN ('NEW', 'FAILED_PUBLISH', 'INDETERMINATE', 'BLOCKED_BY_PRIOR_KEY_FAILURE')
                                 THEN ingested_at ELSE NULL END) AS oldest_unprocessed_at
                 FROM dlt_deck_messages
-                """;
-        return jdbcClient
-                .sql(sql)
-                .query((rs, _) -> new MessageAggregateStats(
+                """ + (allowedTopics != null ? " WHERE dlt_topic IN (:allowedTopics)" : "");
+        JdbcClient.StatementSpec spec = jdbcClient.sql(sql);
+        if (allowedTopics != null) {
+            spec = spec.param("allowedTopics", List.copyOf(allowedTopics));
+        }
+        return spec.query((rs, _) -> new MessageAggregateStats(
                         rs.getLong("total_count"),
                         rs.getLong("actionable_count"),
                         rs.getLong("indeterminate_count"),
@@ -420,6 +479,104 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                         rs.getInt("cluster_count"),
                         readNullableInstant(rs, "oldest_unprocessed_at")))
                 .single();
+    }
+
+    @Override
+    public List<BulkCandidate> findBulkCandidatesByIds(List<UUID> ids) {
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        List<UUID> bounded = ids.size() > 500 ? ids.subList(0, 500) : ids;
+        return jdbcClient
+                .sql("SELECT id, dlt_topic, status FROM dlt_deck_messages WHERE id IN (:ids)")
+                .param("ids", bounded)
+                .query((rs, _) -> new BulkCandidate(
+                        readUuid(rs, "id"),
+                        rs.getString("dlt_topic"),
+                        MessageStatus.valueOf(rs.getString("status"))))
+                .list();
+    }
+
+    @Override
+    public List<BulkCandidate> findBulkCandidatesByFilter(
+            @Nullable String dltTopic,
+            @Nullable String fingerprint,
+            @Nullable Set<String> allowedTopics,
+            Set<MessageStatus> allowedStatuses,
+            int limit) {
+        if (allowedStatuses.isEmpty() || (allowedTopics != null && allowedTopics.isEmpty())) {
+            return List.of();
+        }
+        int safeLimit = Math.clamp(limit, 1, 500);
+        StringBuilder sql = new StringBuilder(
+                "SELECT id, dlt_topic, status FROM dlt_deck_messages WHERE status IN (:statuses)");
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("statuses", allowedStatuses.stream().map(Enum::name).toList());
+        if (dltTopic != null && !dltTopic.isBlank()) {
+            sql.append(" AND dlt_topic = :dltTopic");
+            params.put("dltTopic", dltTopic);
+        }
+        if (allowedTopics != null) {
+            sql.append(" AND dlt_topic IN (:allowedTopics)");
+            params.put("allowedTopics", List.copyOf(allowedTopics));
+        }
+        if (fingerprint != null && !fingerprint.isBlank()) {
+            sql.append(" AND fingerprint = :fingerprint");
+            params.put("fingerprint", fingerprint);
+        }
+        sql.append(" ORDER BY ingested_at ASC, id ASC LIMIT :limit");
+        params.put("limit", safeLimit);
+
+        JdbcClient.StatementSpec spec = jdbcClient.sql(sql.toString());
+        for (Map.Entry<String, Object> e : params.entrySet()) {
+            spec = spec.param(e.getKey(), e.getValue());
+        }
+        return spec.query((rs, _) -> new BulkCandidate(
+                        readUuid(rs, "id"),
+                        rs.getString("dlt_topic"),
+                        MessageStatus.valueOf(rs.getString("status"))))
+                .list();
+    }
+
+    @Override
+    public int bulkUpdateStatus(
+            List<UUID> ids,
+            Set<MessageStatus> allowedFromStatuses,
+            MessageStatus targetStatus,
+            @Nullable String errorReason,
+            Instant now) {
+        if (ids.isEmpty() || allowedFromStatuses.isEmpty()) {
+            return 0;
+        }
+        List<UUID> bounded = ids.size() > 500 ? ids.subList(0, 500) : ids;
+        List<String> fromNames = allowedFromStatuses.stream().map(Enum::name).toList();
+        String reasonVal = truncateReason(errorReason);
+        String reasonExpr = targetStatus == MessageStatus.NEW
+                ? "NULL"
+                : (reasonVal != null ? ":reason" : "last_error_reason");
+        String sql = """
+                UPDATE dlt_deck_messages
+                SET status = :targetStatus,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    last_error_reason = %s,
+                    updated_at = :now
+                WHERE id IN (:ids)
+                  AND status IN (:fromStatuses)
+                """.formatted(reasonExpr);
+        Integer updated = txTemplate.execute(_ -> {
+            JdbcClient.StatementSpec spec = jdbcClient
+                    .sql(sql)
+                    .param("targetStatus", targetStatus.name())
+                    .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
+                    .param("ids", bounded)
+                    .param("fromStatuses", fromNames);
+            if (targetStatus != MessageStatus.NEW && reasonVal != null) {
+                spec = spec.param("reason", reasonVal);
+            }
+            return spec.update();
+        });
+        return updated == null ? 0 : updated;
     }
 
     @Override
@@ -601,8 +758,14 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                             UPDATE dlt_deck_replay_plans
                             SET total_claimed = total_claimed + 1
                             WHERE id = :planId
-                              AND status = 'RUNNING'
-                              AND total_claimed < max_records
+                              AND (
+                                (status = 'RUNNING' AND total_claimed < max_records)
+                                OR (status = 'CANARY_RUNNING' AND total_claimed < CASE
+                                    WHEN canary_target_claimed > 0 AND canary_target_claimed < max_records THEN canary_target_claimed
+                                    WHEN canary_count > 0 AND canary_count < max_records THEN canary_count
+                                    ELSE max_records
+                                END)
+                              )
                             """)
                     .param("planId", planId)
                     .update();

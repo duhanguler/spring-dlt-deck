@@ -54,6 +54,38 @@ public final class MakerCheckerPolicy {
             int snapshotCount,
             @Nullable UUID targetMessageId,
             @Nullable String keyFingerprintFilter) {
+        return computePlanSpecHash(
+                name,
+                fingerprintFilter,
+                dltTopicFilter,
+                targetTopic,
+                orderingMode,
+                payloadPatchJson,
+                rateLimitPerSec,
+                maxRecords,
+                snapshotCount,
+                targetMessageId,
+                keyFingerprintFilter,
+                0,
+                0,
+                0);
+    }
+
+    public String computePlanSpecHash(
+            String name,
+            @Nullable String fingerprintFilter,
+            @Nullable String dltTopicFilter,
+            String targetTopic,
+            ReplayOrderingMode orderingMode,
+            @Nullable String payloadPatchJson,
+            int rateLimitPerSec,
+            int maxRecords,
+            int snapshotCount,
+            @Nullable UUID targetMessageId,
+            @Nullable String keyFingerprintFilter,
+            int canaryCount,
+            int canarySoakSeconds,
+            int canaryMaxFailures) {
         StringBuilder canonical = new StringBuilder(256);
         appendField(canonical, name);
         appendField(canonical, fingerprintFilter);
@@ -68,6 +100,13 @@ public final class MakerCheckerPolicy {
         if (targetMessageId != null || keyFingerprintFilter != null) {
             appendField(canonical, targetMessageId == null ? null : targetMessageId.toString());
             appendField(canonical, keyFingerprintFilter);
+        }
+        // Preserves bit-exact v0.1.0/v0.2.0 planSpecHash when progressive canary is disabled.
+        if (canaryCount > 0 || canarySoakSeconds > 0 || canaryMaxFailures > 0) {
+            appendField(canonical, "canary");
+            appendField(canonical, Integer.toString(canaryCount));
+            appendField(canonical, Integer.toString(canarySoakSeconds));
+            appendField(canonical, Integer.toString(canaryMaxFailures));
         }
         return ExceptionFingerprinter.sha256Hex(canonical.toString());
     }
@@ -84,7 +123,10 @@ public final class MakerCheckerPolicy {
                 plan.maxRecords(),
                 plan.snapshotCount(),
                 plan.targetMessageId(),
-                plan.keyFingerprintFilter());
+                plan.keyFingerprintFilter(),
+                plan.canaryCount(),
+                plan.canarySoakSeconds(),
+                plan.canaryMaxFailures());
     }
 
     public void verifyApprovalAllowed(ReplayPlan plan, ActorContext approver, @Nullable String expectedSpecHash) {

@@ -120,4 +120,34 @@ public class DltDeckCoreAutoConfiguration {
     public ReplayRateLimitCoordinator dltDeckLocalRateLimitCoordinator(@Qualifier("dltDeckInternal") Clock clock) {
         return new LocalRateLimitCoordinator(clock);
     }
+
+    @Bean
+    @ConditionalOnMissingBean(io.github.duhanguler.dltdeck.core.spi.TopicAccessPolicy.class)
+    public io.github.duhanguler.dltdeck.core.spi.TopicAccessPolicy dltDeckTopicAccessPolicy(
+            DltDeckProperties properties) {
+        DltDeckProperties.TopicRbac rbac = properties.getSecurity().getTopicRbac();
+        if (!rbac.isEnabled()) {
+            return io.github.duhanguler.dltdeck.core.spi.TopicAccessPolicy.ALLOW_ALL;
+        }
+        java.util.List<io.github.duhanguler.dltdeck.core.policy.RuleBasedTopicAccessPolicy.TopicAccessRule> rules =
+                new java.util.ArrayList<>(rbac.getRules().size());
+        for (DltDeckProperties.TopicRule rule : rbac.getRules()) {
+            java.util.Set<io.github.duhanguler.dltdeck.core.spi.TopicAccessPolicy.TopicPermission> perms =
+                    new java.util.LinkedHashSet<>();
+            for (String p : rule.getPermissions()) {
+                if (p != null && !p.isBlank()) {
+                    perms.add(io.github.duhanguler.dltdeck.core.spi.TopicAccessPolicy.TopicPermission.valueOf(
+                            p.trim().toUpperCase(java.util.Locale.ROOT)));
+                }
+            }
+            rules.add(new io.github.duhanguler.dltdeck.core.policy.RuleBasedTopicAccessPolicy.TopicAccessRule(
+                    rule.getName(),
+                    rule.getTopicPattern(),
+                    rule.getTargetTopicPattern(),
+                    java.util.Set.copyOf(rule.getAllowedGroups()),
+                    perms));
+        }
+        return new io.github.duhanguler.dltdeck.core.policy.RuleBasedTopicAccessPolicy(
+                java.util.Set.copyOf(rbac.getBypassGroups()), rules);
+    }
 }

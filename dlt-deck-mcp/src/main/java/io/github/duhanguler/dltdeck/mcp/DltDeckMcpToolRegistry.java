@@ -21,7 +21,7 @@ public final class DltDeckMcpToolRegistry {
 
     public static final String PROTOCOL_VERSION = "2025-03-26";
     public static final String SERVER_NAME = "spring-dlt-deck-mcp";
-    public static final String SERVER_VERSION = "0.2.0";
+    public static final String SERVER_VERSION = "0.3.0";
 
     public static final String TOOL_LIST_CLUSTERS = "list_dlt_clusters";
     public static final String TOOL_INSPECT_MESSAGE = "inspect_dlt_message";

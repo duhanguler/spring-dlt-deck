@@ -16,4 +16,35 @@ public record AuditEntry(
         String detailsJson,
         String prevHash,
         String entryHash,
-        Instant createdAt) {}
+        Instant createdAt,
+        @Nullable String dltTopic) {
+
+    public AuditEntry(
+            long sequenceNo,
+            UUID eventId,
+            String actor,
+            String actorRole,
+            String action,
+            String targetType,
+            String targetId,
+            @Nullable String merkleRoot,
+            String detailsJson,
+            String prevHash,
+            String entryHash,
+            Instant createdAt) {
+        this(
+                sequenceNo,
+                eventId,
+                actor,
+                actorRole,
+                action,
+                targetType,
+                targetId,
+                merkleRoot,
+                detailsJson,
+                prevHash,
+                entryHash,
+                createdAt,
+                null);
+    }
+}
