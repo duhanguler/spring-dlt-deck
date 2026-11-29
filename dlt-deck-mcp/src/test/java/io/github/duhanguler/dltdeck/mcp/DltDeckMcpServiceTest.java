@@ -89,7 +89,7 @@ class DltDeckMcpServiceTest {
             var codec = new DefaultPayloadCodec(mapper);
 
             var service = new DltDeckControlPlaneService(
-                    msgRepo, planRepo, auditRepo,
+                    msgRepo, planRepo, stripeStore, auditRepo, blastGuard,
                     new DltBatchIngestionEngine(
                             Map.of(), admin, props, new SafeSpringHeaderExtractor(), codec,
                             new ExceptionFingerprinter(), msgRepo, planRepo, stripeStore, blastGuard, clock),
