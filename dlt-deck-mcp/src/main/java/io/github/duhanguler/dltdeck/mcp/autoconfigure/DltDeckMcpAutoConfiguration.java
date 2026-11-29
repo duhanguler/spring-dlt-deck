@@ -61,8 +61,9 @@ public class DltDeckMcpAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public DltDeckMcpService dltDeckMcpService(DltDeckControlPlaneService controlPlaneService) {
-        return new DltDeckMcpService(controlPlaneService);
+    public DltDeckMcpService dltDeckMcpService(
+            DltDeckControlPlaneService controlPlaneService, DltDeckMcpProperties mcpProperties) {
+        return new DltDeckMcpService(controlPlaneService, mcpProperties);
     }
 
     @Bean
@@ -83,8 +84,9 @@ public class DltDeckMcpAutoConfiguration {
         DltDeckMcpWebHandler dltDeckMcpWebHandler(
                 DltDeckMcpToolRegistry toolRegistry,
                 DltDeckMcpProperties mcpProperties,
+                DltDeckProperties deckProperties,
                 @Qualifier("dltDeckInternal") JsonMapper jsonMapper) {
-            return new DltDeckMcpWebHandler(toolRegistry, mcpProperties, jsonMapper);
+            return new DltDeckMcpWebHandler(toolRegistry, mcpProperties, deckProperties, jsonMapper);
         }
 
         @Bean(name = "dltDeckMcpRouterFunction")

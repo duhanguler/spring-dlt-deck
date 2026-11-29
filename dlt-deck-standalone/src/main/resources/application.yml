@@ -38,10 +38,19 @@ dlt:
     base-path: ${DLT_DECK_BASE_PATH:/dlt-deck}
     security:
       fail-on-default-secrets: ${DLT_DECK_SECURITY_FAIL_ON_DEFAULT_SECRETS:true}
+      topic-rbac:
+        enabled: ${DLT_DECK_SECURITY_TOPIC_RBAC_ENABLED:false}
     storage:
       auto-migrate: ${DLT_DECK_STORAGE_AUTO_MIGRATE:true}
       cursor-hmac-secret: ${DLT_DECK_STORAGE_CURSOR_HMAC_SECRET:dlt-deck-default-dev-hmac-secret-change-in-prod-32b}
     redis:
       enabled: ${DLT_DECK_REDIS_ENABLED:false}
+    schema-registry:
+      enabled: ${DLT_DECK_SCHEMA_REGISTRY_ENABLED:false}
+    alerts:
+      enabled: ${DLT_DECK_ALERTS_ENABLED:false}
     mcp:
       enabled: ${DLT_DECK_MCP_ENABLED:false}
+    standalone:
+      auth:
+        mode: ${DLT_DECK_STANDALONE_AUTH_MODE:BASIC}
