@@ -61,7 +61,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build Standalone Production AOT Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: dlt-deck-standalone/Dockerfile
@@ -70,7 +70,7 @@ jobs:
           tags: spring-dlt-deck:ci
 
       - name: Build Demo AOT Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: dlt-deck-demo/Dockerfile
