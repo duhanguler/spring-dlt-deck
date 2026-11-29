@@ -1,0 +1,27 @@
+# ADR-008: Zero-Bloat Schema Registry Integration & Crash-Safe Progressive Canary Replay
+
+- **Status:** Accepted
+- **Date:** 2026-11-29
+- **Context:** Inspecting Avro/Protobuf/JSON Schema poison pills and detecting schema drift without pulling `io.confluent:kafka-schema-registry-client` or Jackson 2 into the Spring Boot 4.2 / Jackson 3 classpath, while making high-volume replay safe via an automated Canary + Soak gate that survives multi-pod crashes and concurrent stripe workers.
+
+## Decision
+
+1. **Optional Zero-Bloat `dlt-deck-schema-registry` Module:**
+   - Implemented as a strictly optional Maven module (`io.github.duhanguler:dlt-deck-schema-registry`) exporting a single `SchemaRegistryInspector` SPI implementation (`DefaultSchemaRegistryInspector`) so `dlt-deck-core` and `dlt-deck-spring-boot-starter` remain completely free of Avro/Protobuf/Schema Registry dependencies when not enabled.
+   - **Pure JDK 25 `HttpClient` Transport (`SchemaRegistryHttpClient`):** Talks directly to Confluent Schema Registry (`/schemas/ids/{id}`, `/subjects/{subject}/versions/latest`, `/subjects/{subject}/versions/{version}`) and Apicurio Registry v2/v3 (`/apis/registry/v2/ids/globalIds/{id}`, `/apis/registry/v3/ids/contentIds/{id}`) over Jackson 3 (`tools.jackson.*`). Enforces SSRF host pinning strictly against statically configured `urls`, disables redirects (`Redirect.NEVER`), and caches positive + negative lookups in a bounded LRU map so a slow or unreachable registry never stalls DLT triage.
+   - **DoS-Hardened Decoders + Authentic Drift Detection:**
+     - **Avro (`AvroWirePayloadDecoder`):** Validates Confluent 5-byte `0x00 + uint32` and Apicurio 9-byte `0x00 + uint64` / header wire frames (`apicurio.value.globalId` / `contentId`), decodes binary payloads via Apache Avro `BinaryDecoder` with strict depth (`32`), element (`10_000`), and byte-length (`1_048_576`) caps, and evaluates real `SchemaCompatibility.checkReaderWriterCompatibility(latest, writer)` to flag breaking drift.
+     - **Protobuf (`ProtobufWirePayloadDecoder`):** Zero-`protoc` pure-Java ZigZag message-index decoder + `.proto` AST parser supporting nested messages, enums, `oneof`, `map<K,V>`, imported references (`SchemaReference` up to depth 8), and Google Well-Known Types (`Timestamp`, `Duration`, `Any`, `Struct`, wrappers), translating wire fields cleanly to Jackson 3 JSON.
+     - **JSON Schema (`JsonSchemaWirePayloadDecoder`):** Validates required fields, primitive/array/object types, enums, and `additionalProperties: false` against the latest subject schema.
+   - **Mandatory PII Redaction & Tier-1 Dry-Run Guard:** `DltDeckControlPlaneService.inspectMessage(...)` passes decoded JSON through `PiiRedactor` whenever `!unmask` so binary Avro/Protobuf payloads never bypass PII masking. `TieredDryRunService.runTier1(...)` fails Tier-1 dry-run if breaking schema drift or wire decode errors are detected against the target topic's latest schema.
+   - **Build-Time ArchUnit Enforcement (`SchemaRegistryArchitectureTest`):** Forbids `io.confluent.*`, `com.fasterxml.jackson.*` source imports, `ThreadLocal`, and global `WebMvcConfigurer`.
+
+2. **Crash-Safe Progressive Canary Replay (`CANARY_RUNNING -> CANARY_SOAKING -> RUNNING`):**
+   - `ReplayPlan` adds optional `canaryMaxRecords` (`0` = disabled, preserving bit-exact `v0.1`/`v0.2` `planSpecHash` via conditional canonical hashing) and `canarySoakSeconds`, plus mutable `canaryTargetClaimed` (`V003__v030_enterprise_governance.sql`).
+   - **Two-Stage Atomic Budget:** During `CANARY_RUNNING`, `claimForReplayWithBudget(...)` caps total claimed records across all pods at `canaryMaxRecords` while preserving per-key HoL ordering. Once `canaryMaxRecords` records are published (or all matching records finish) without failures, the plan enters `CANARY_SOAKING` with `canary_soak_until = NOW() + canary_soak_seconds`.
+   - **Zero-Tolerance Canary Gate:** During `CANARY_RUNNING` and `CANARY_SOAKING`, any single `FAILED_PUBLISH`, `INDETERMINATE`, or correlated re-DLT ingestion (`DltBatchIngestionEngine`) immediately trips the plan to `PAUSED_BLAST_RADIUS` (without waiting for the regular `minSampleSize` threshold) and emits a `CRITICAL` `PLAN_CANARY_FAILED` alert.
+   - **Single-Transaction Atomic Promotion:** When the soak window expires cleanly, `promoteCanaryToRunningAndResetStripes(planId, now)` atomically verifies `status = 'CANARY_SOAKING' AND canary_soak_until <= now`, sets `status = 'RUNNING'`, `canary_promoted_at = now`, and resets all `dlt_deck_plan_stripes` leases in a **single database transaction** so no pod can ever observe a half-promoted state or double-claim already-published canary records.
+   - **Canary-Safe Resume:** `resumeReplayPlan(planId, reason, skipCanary)` defaults `skipCanary = false`, re-entering `CANARY_RUNNING` and incrementing `canary_target_claimed = alreadyPublished + canaryMaxRecords` so a newly patched canary batch is freshly tested unless an `APPROVER` explicitly opts in to `skipCanary = true`.
+
+3. **Merkle-Audited Bulk Operations:**
+   - `POST /api/messages/bulk-discard` (`OPERATOR`/`APPROVER`) and `POST /api/messages/bulk-resolve` (`APPROVER` only, for `INDETERMINATE` -> `PUBLISHED`/`DISCARDED`) enforce strict per-message Topic RBAC (`DISCARD` / `RESOLVE_INDETERMINATE`), bounded batch size (`<= 500`), single-transaction status transitions, and compact SHA-256 Merkle root audit entries (`BULK_DISCARD`, `BULK_RESOLVE_INDETERMINATE`) instead of flooding the audit ledger with 500 linear rows.

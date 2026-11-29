@@ -7,6 +7,7 @@ COPY dlt-deck-bom dlt-deck-bom
 COPY dlt-deck-core dlt-deck-core
 COPY dlt-deck-storage-jdbc dlt-deck-storage-jdbc
 COPY dlt-deck-storage-redis dlt-deck-storage-redis
+COPY dlt-deck-schema-registry dlt-deck-schema-registry
 COPY dlt-deck-spring-boot-starter dlt-deck-spring-boot-starter
 COPY dlt-deck-mcp dlt-deck-mcp
 COPY dlt-deck-test-support dlt-deck-test-support

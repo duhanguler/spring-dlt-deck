@@ -56,6 +56,7 @@ jobs:
             dlt-deck-core/target/dlt-deck-core-*.jar
             dlt-deck-storage-jdbc/target/dlt-deck-storage-jdbc-*.jar
             dlt-deck-storage-redis/target/dlt-deck-storage-redis-*.jar
+            dlt-deck-schema-registry/target/dlt-deck-schema-registry-*.jar
             dlt-deck-spring-boot-starter/target/dlt-deck-spring-boot-starter-*.jar
             dlt-deck-mcp/target/dlt-deck-mcp-*.jar
             dlt-deck-test-support/target/dlt-deck-test-support-*.jar
