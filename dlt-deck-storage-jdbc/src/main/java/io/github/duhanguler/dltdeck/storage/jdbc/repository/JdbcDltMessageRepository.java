@@ -8,6 +8,8 @@ import io.github.duhanguler.dltdeck.core.model.FailureCategory;
 import io.github.duhanguler.dltdeck.core.model.FingerprintCluster;
 import io.github.duhanguler.dltdeck.core.model.IngestedDltMessage;
 import io.github.duhanguler.dltdeck.core.model.KeysetPage;
+import io.github.duhanguler.dltdeck.core.model.MessageAggregateStats;
+import io.github.duhanguler.dltdeck.core.model.MessageSearchCriteria;
 import io.github.duhanguler.dltdeck.core.model.MessageStatus;
 import io.github.duhanguler.dltdeck.core.model.PayloadFormat;
 import io.github.duhanguler.dltdeck.core.policy.AuditHashChain;
@@ -23,9 +25,11 @@ import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.jspecify.annotations.Nullable;
@@ -43,13 +47,14 @@ import tools.jackson.databind.json.JsonMapper;
  *
  * <p>Uses short, bounded transactions exclusively:
  * <ul>
- *   <li>TX1 ({@link #claimForReplay}): claims a single record and increments {@code fencing_token}, committing immediately before Kafka I/O.</li>
- *   <li>TX2 ({@link #markPublished} / {@link #markFailedPublish}): commits post-Kafka outcome fenced by {@code fencing_token}.</li>
+ *   <li>TX1 ({@link #claimForReplay} / {@link #claimForReplayWithBudget}): claims a single record and increments {@code fencing_token}, committing immediately before Kafka I/O.</li>
+ *   <li>TX2 ({@link #markPublished} / {@link #markFailedPublish} / {@link #markIndeterminate}): commits post-Kafka outcome fenced by {@code fencing_token}.</li>
  * </ul>
  */
 public final class JdbcDltMessageRepository implements DltMessageRepository {
 
     private static final TypeReference<Map<String, String>> HEADER_MAP_TYPE = new TypeReference<>() {};
+    private static final int MAX_ERROR_REASON_LENGTH = 512;
 
     private final JdbcClient jdbcClient;
     private final JdbcTemplate jdbcTemplate;
@@ -78,18 +83,27 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
 
     @Override
     public int ingestBatch(List<IngestedDltMessage> messages) {
+        return ingestBatchReturningInsertedIds(messages).size();
+    }
+
+    @Override
+    public Set<UUID> ingestBatchReturningInsertedIds(List<IngestedDltMessage> messages) {
         if (messages.isEmpty()) {
-            return 0;
+            return Set.of();
         }
-        Integer inserted = txTemplate.execute(_ -> {
+        Set<UUID> inserted = txTemplate.execute(_ -> {
             upsertFingerprints(messages);
             List<IngestedDltMessage> insertedMessages = insertHotMessages(messages);
             if (!insertedMessages.isEmpty()) {
                 insertColdPayloads(insertedMessages);
             }
-            return insertedMessages.size();
+            Set<UUID> ids = new LinkedHashSet<>(insertedMessages.size());
+            for (IngestedDltMessage m : insertedMessages) {
+                ids.add(m.id());
+            }
+            return ids;
         });
-        return inserted == null ? 0 : inserted;
+        return inserted == null ? Set.of() : inserted;
     }
 
     private void upsertFingerprints(List<IngestedDltMessage> messages) {
@@ -308,21 +322,55 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
             @Nullable MessageStatus status,
             @Nullable String cursor,
             int limit) {
+        return searchMessages(MessageSearchCriteria.basic(dltTopic, fingerprint, status), cursor, limit);
+    }
+
+    @Override
+    public KeysetPage<DltMessageSummary> searchMessages(
+            MessageSearchCriteria criteria, @Nullable String cursor, int limit) {
         int safeLimit = Math.clamp(limit, 1, 200);
         StringBuilder sql = new StringBuilder("SELECT * FROM dlt_deck_messages WHERE 1=1");
         Map<String, Object> params = new LinkedHashMap<>();
 
-        if (dltTopic != null && !dltTopic.isBlank()) {
+        if (criteria.dltTopic() != null && !criteria.dltTopic().isBlank()) {
             sql.append(" AND dlt_topic = :dltTopic");
-            params.put("dltTopic", dltTopic);
+            params.put("dltTopic", criteria.dltTopic());
         }
-        if (fingerprint != null && !fingerprint.isBlank()) {
+        if (criteria.fingerprint() != null && !criteria.fingerprint().isBlank()) {
             sql.append(" AND fingerprint = :fingerprint");
-            params.put("fingerprint", fingerprint);
+            params.put("fingerprint", criteria.fingerprint());
         }
-        if (status != null) {
+        if (criteria.status() != null) {
             sql.append(" AND status = :status");
-            params.put("status", status.name());
+            params.put("status", criteria.status().name());
+        }
+        if (criteria.failureCategory() != null) {
+            sql.append(" AND failure_category = :failureCategory");
+            params.put("failureCategory", criteria.failureCategory().name());
+        }
+        if (criteria.keyFingerprint() != null && !criteria.keyFingerprint().isBlank()) {
+            sql.append(" AND key_fingerprint = :keyFingerprint");
+            params.put("keyFingerprint", criteria.keyFingerprint());
+        }
+        if (criteria.originalConsumerGroup() != null && !criteria.originalConsumerGroup().isBlank()) {
+            sql.append(" AND original_consumer_group = :origCg");
+            params.put("origCg", criteria.originalConsumerGroup());
+        }
+        if (criteria.minOffset() != null) {
+            sql.append(" AND dlt_offset >= :minOffset");
+            params.put("minOffset", criteria.minOffset());
+        }
+        if (criteria.maxOffset() != null) {
+            sql.append(" AND dlt_offset <= :maxOffset");
+            params.put("maxOffset", criteria.maxOffset());
+        }
+        if (criteria.ingestedFrom() != null) {
+            sql.append(" AND ingested_at >= :ingestedFrom");
+            params.put("ingestedFrom", Timestamp.from(AuditHashChain.normalizeTimestamp(criteria.ingestedFrom())));
+        }
+        if (criteria.ingestedTo() != null) {
+            sql.append(" AND ingested_at <= :ingestedTo");
+            params.put("ingestedTo", Timestamp.from(AuditHashChain.normalizeTimestamp(criteria.ingestedTo())));
         }
         if (cursor != null && !cursor.isBlank()) {
             KeysetCursorCodec.CursorToken token = cursorCodec.decode(cursor);
@@ -346,6 +394,32 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
             nextCursor = cursorCodec.encode(last.ingestedAt(), last.id());
         }
         return new KeysetPage<>(pageItems, nextCursor, hasMore);
+    }
+
+    @Override
+    public MessageAggregateStats aggregateStats() {
+        String sql = """
+                SELECT COUNT(*) AS total_count,
+                       COALESCE(SUM(CASE WHEN status IN ('NEW', 'FAILED_PUBLISH') THEN 1 ELSE 0 END), 0) AS actionable_count,
+                       COALESCE(SUM(CASE WHEN status = 'INDETERMINATE' THEN 1 ELSE 0 END), 0) AS indeterminate_count,
+                       COALESCE(SUM(CASE WHEN status = 'BLOCKED_BY_PRIOR_KEY_FAILURE' THEN 1 ELSE 0 END), 0) AS blocked_hol_count,
+                       COALESCE(SUM(CASE WHEN status = 'QUARANTINED' THEN 1 ELSE 0 END), 0) AS quarantined_count,
+                       COUNT(DISTINCT fingerprint) AS cluster_count,
+                       MIN(CASE WHEN status IN ('NEW', 'FAILED_PUBLISH', 'INDETERMINATE', 'BLOCKED_BY_PRIOR_KEY_FAILURE')
+                                THEN ingested_at ELSE NULL END) AS oldest_unprocessed_at
+                FROM dlt_deck_messages
+                """;
+        return jdbcClient
+                .sql(sql)
+                .query((rs, _) -> new MessageAggregateStats(
+                        rs.getLong("total_count"),
+                        rs.getLong("actionable_count"),
+                        rs.getLong("indeterminate_count"),
+                        rs.getLong("blocked_hol_count"),
+                        rs.getLong("quarantined_count"),
+                        rs.getInt("cluster_count"),
+                        readNullableInstant(rs, "oldest_unprocessed_at")))
+                .single();
     }
 
     @Override
@@ -401,6 +475,16 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
     @Override
     public int countEligibleForPlan(
             @Nullable String dltTopicFilter, @Nullable String fingerprintFilter, int maxRecords) {
+        return countEligibleForPlan(dltTopicFilter, fingerprintFilter, null, null, maxRecords);
+    }
+
+    @Override
+    public int countEligibleForPlan(
+            @Nullable String dltTopicFilter,
+            @Nullable String fingerprintFilter,
+            @Nullable UUID targetMessageId,
+            @Nullable String keyFingerprintFilter,
+            int maxRecords) {
         StringBuilder sql = new StringBuilder(
                 "SELECT COUNT(*) FROM dlt_deck_messages WHERE status IN ('NEW', 'FAILED_PUBLISH')");
         Map<String, Object> params = new LinkedHashMap<>();
@@ -411,6 +495,14 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
         if (fingerprintFilter != null && !fingerprintFilter.isBlank()) {
             sql.append(" AND fingerprint = :fingerprint");
             params.put("fingerprint", fingerprintFilter);
+        }
+        if (targetMessageId != null) {
+            sql.append(" AND id = :targetMessageId");
+            params.put("targetMessageId", targetMessageId);
+        }
+        if (keyFingerprintFilter != null && !keyFingerprintFilter.isBlank()) {
+            sql.append(" AND key_fingerprint = :keyFp");
+            params.put("keyFp", keyFingerprintFilter);
         }
         JdbcClient.StatementSpec spec = jdbcClient.sql(sql.toString());
         for (Map.Entry<String, Object> e : params.entrySet()) {
@@ -427,24 +519,62 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
             int stripeCount,
             int stripeId,
             int limit) {
+        return findEligibleForStripe(dltTopicFilter, fingerprintFilter, null, null, false, stripeCount, stripeId, limit);
+    }
+
+    @Override
+    public List<DltMessageSummary> findEligibleForStripe(
+            @Nullable String dltTopicFilter,
+            @Nullable String fingerprintFilter,
+            @Nullable UUID targetMessageId,
+            @Nullable String keyFingerprintFilter,
+            boolean preserveKeyOrder,
+            int stripeCount,
+            int stripeId,
+            int limit) {
         int safeLimit = Math.clamp(limit, 1, 500);
         StringBuilder sql = new StringBuilder("""
-                SELECT * FROM dlt_deck_messages
-                WHERE status IN ('NEW', 'FAILED_PUBLISH')
-                  AND (MOD(MOD(COALESCE(original_partition, message_key_hash), :stripeCount) + :stripeCount, :stripeCount)) = :stripeId
+                SELECT m.* FROM dlt_deck_messages m
+                WHERE m.status IN ('NEW', 'FAILED_PUBLISH')
+                  AND (MOD(MOD(COALESCE(CASE WHEN m.original_partition >= 0 THEN m.original_partition ELSE NULL END, m.message_key_hash), :stripeCount) + :stripeCount, :stripeCount)) = :stripeId
                 """);
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("stripeCount", stripeCount);
         params.put("stripeId", stripeId);
         if (dltTopicFilter != null && !dltTopicFilter.isBlank()) {
-            sql.append(" AND dlt_topic = :dltTopic");
+            sql.append(" AND m.dlt_topic = :dltTopic");
             params.put("dltTopic", dltTopicFilter);
         }
         if (fingerprintFilter != null && !fingerprintFilter.isBlank()) {
-            sql.append(" AND fingerprint = :fingerprint");
+            sql.append(" AND m.fingerprint = :fingerprint");
             params.put("fingerprint", fingerprintFilter);
         }
-        sql.append(" ORDER BY COALESCE(original_offset, dlt_offset) ASC, dlt_offset ASC LIMIT :limit");
+        if (targetMessageId != null) {
+            sql.append(" AND m.id = :targetMessageId");
+            params.put("targetMessageId", targetMessageId);
+        }
+        if (keyFingerprintFilter != null && !keyFingerprintFilter.isBlank()) {
+            sql.append(" AND m.key_fingerprint = :keyFp");
+            params.put("keyFp", keyFingerprintFilter);
+        }
+        if (preserveKeyOrder) {
+            sql.append("""
+                     AND (m.key_fingerprint IS NULL OR NOT EXISTS (
+                         SELECT 1 FROM dlt_deck_messages prev
+                         WHERE prev.dlt_topic = m.dlt_topic
+                           AND prev.key_fingerprint = m.key_fingerprint
+                           AND prev.status IN ('INDETERMINATE', 'FAILED_PUBLISH', 'CLAIMED')
+                           AND (
+                               COALESCE(prev.original_offset, prev.dlt_offset) < COALESCE(m.original_offset, m.dlt_offset)
+                               OR (
+                                   COALESCE(prev.original_offset, prev.dlt_offset) = COALESCE(m.original_offset, m.dlt_offset)
+                                   AND prev.dlt_offset < m.dlt_offset
+                               )
+                           )
+                     ))
+                    """);
+        }
+        sql.append(" ORDER BY COALESCE(m.original_offset, m.dlt_offset) ASC, m.dlt_offset ASC LIMIT :limit");
         params.put("limit", safeLimit);
 
         JdbcClient.StatementSpec spec = jdbcClient.sql(sql.toString());
@@ -457,30 +587,63 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
     @Override
     public Optional<ClaimedMessage> claimForReplay(
             UUID messageId, UUID planId, String leaseOwner, Instant leaseExpiresAt, Instant now) {
-        return txTemplate.execute(_ -> {
-            int updated = jdbcClient
+        Optional<ClaimedMessage> res = txTemplate.execute(_ -> claimMessageLocked(
+                messageId, planId, leaseOwner, leaseExpiresAt, now));
+        return res == null ? Optional.empty() : res;
+    }
+
+    @Override
+    public Optional<ClaimedMessage> claimForReplayWithBudget(
+            UUID messageId, UUID planId, String leaseOwner, Instant leaseExpiresAt, Instant now) {
+        Optional<ClaimedMessage> res = txTemplate.execute(txStatus -> {
+            int reserved = jdbcClient
                     .sql("""
-                            UPDATE dlt_deck_messages
-                            SET status = 'CLAIMED',
-                                active_plan_id = :planId,
-                                fencing_token = fencing_token + 1,
-                                lease_owner = :owner,
-                                lease_expires_at = :expiresAt,
-                                updated_at = :now
-                            WHERE id = :id AND status IN ('NEW', 'FAILED_PUBLISH')
+                            UPDATE dlt_deck_replay_plans
+                            SET total_claimed = total_claimed + 1
+                            WHERE id = :planId
+                              AND status = 'RUNNING'
+                              AND total_claimed < max_records
                             """)
                     .param("planId", planId)
-                    .param("owner", leaseOwner)
-                    .param("expiresAt", Timestamp.from(AuditHashChain.normalizeTimestamp(leaseExpiresAt)))
-                    .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
-                    .param("id", messageId)
                     .update();
-            if (updated == 0) {
+            if (reserved == 0) {
                 return Optional.empty();
             }
-            return findDetailById(messageId)
-                    .map(detail -> new ClaimedMessage(detail, detail.summary().fencingToken()));
+            Optional<ClaimedMessage> claimed =
+                    claimMessageLocked(messageId, planId, leaseOwner, leaseExpiresAt, now);
+            if (claimed.isEmpty()) {
+                txStatus.setRollbackOnly();
+                return Optional.empty();
+            }
+            return claimed;
         });
+        return res == null ? Optional.empty() : res;
+    }
+
+    private Optional<ClaimedMessage> claimMessageLocked(
+            UUID messageId, UUID planId, String leaseOwner, Instant leaseExpiresAt, Instant now) {
+        int updated = jdbcClient
+                .sql("""
+                        UPDATE dlt_deck_messages
+                        SET status = 'CLAIMED',
+                            active_plan_id = :planId,
+                            fencing_token = fencing_token + 1,
+                            lease_owner = :owner,
+                            lease_expires_at = :expiresAt,
+                            updated_at = :now
+                        WHERE id = :id AND status IN ('NEW', 'FAILED_PUBLISH')
+                        """)
+                .param("planId", planId)
+                .param("owner", leaseOwner)
+                .param("expiresAt", Timestamp.from(AuditHashChain.normalizeTimestamp(leaseExpiresAt)))
+                .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
+                .param("id", messageId)
+                .update();
+        if (updated == 0) {
+            return Optional.empty();
+        }
+        return findDetailById(messageId)
+                .map(detail -> new ClaimedMessage(detail, detail.summary().fencingToken()));
     }
 
     @Override
@@ -498,6 +661,7 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                                     published_offset = :pubOffset,
                                     lease_owner = NULL,
                                     lease_expires_at = NULL,
+                                    last_error_reason = NULL,
                                     updated_at = :now
                                 WHERE id = :id AND status = 'CLAIMED' AND fencing_token = :token
                                 """)
@@ -513,15 +677,45 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
 
     @Override
     public boolean markFailedPublish(UUID messageId, long expectedFencingToken, Instant now) {
+        return markFailedPublish(messageId, expectedFencingToken, null, now);
+    }
+
+    @Override
+    public boolean markFailedPublish(
+            UUID messageId, long expectedFencingToken, @Nullable String errorReason, Instant now) {
         Boolean ok = txTemplate.execute(_ -> jdbcClient
                         .sql("""
                                 UPDATE dlt_deck_messages
                                 SET status = 'FAILED_PUBLISH',
                                     lease_owner = NULL,
                                     lease_expires_at = NULL,
+                                    last_error_reason = :reason,
                                     updated_at = :now
                                 WHERE id = :id AND status = 'CLAIMED' AND fencing_token = :token
                                 """)
+                        .param("reason", truncateReason(errorReason))
+                        .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
+                        .param("id", messageId)
+                        .param("token", expectedFencingToken)
+                        .update()
+                > 0);
+        return Boolean.TRUE.equals(ok);
+    }
+
+    @Override
+    public boolean markIndeterminate(
+            UUID messageId, long expectedFencingToken, @Nullable String errorReason, Instant now) {
+        Boolean ok = txTemplate.execute(_ -> jdbcClient
+                        .sql("""
+                                UPDATE dlt_deck_messages
+                                SET status = 'INDETERMINATE',
+                                    lease_owner = NULL,
+                                    lease_expires_at = NULL,
+                                    last_error_reason = :reason,
+                                    updated_at = :now
+                                WHERE id = :id AND status = 'CLAIMED' AND fencing_token = :token
+                                """)
+                        .param("reason", truncateReason(errorReason))
                         .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
                         .param("id", messageId)
                         .param("token", expectedFencingToken)
@@ -544,7 +738,7 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                                 WHERE dlt_topic = :dltTopic
                                   AND key_fingerprint = :keyFp
                                   AND id <> :excludeId
-                                  AND status = 'NEW'
+                                  AND status IN ('NEW', 'FAILED_PUBLISH')
                                 """)
                         .param("planId", planId)
                         .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
@@ -561,7 +755,7 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                                 updated_at = :now
                             WHERE dlt_topic = :dltTopic
                               AND key_fingerprint = :keyFp
-                              AND status = 'NEW'
+                              AND status IN ('NEW', 'FAILED_PUBLISH')
                             """)
                     .param("planId", planId)
                     .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
@@ -575,6 +769,30 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
     @Override
     public List<DltMessageSummary> sweepExpiredLeasesToIndeterminate(Instant now, int limit) {
         Timestamp nowTs = Timestamp.from(AuditHashChain.normalizeTimestamp(now));
+        int safeLimit = Math.clamp(limit, 1, 500);
+        if (dialect == DltDeckDatabaseDialect.POSTGRESQL) {
+            List<DltMessageSummary> result = txTemplate.execute(_ -> jdbcClient
+                    .sql("""
+                            UPDATE dlt_deck_messages
+                            SET status = 'INDETERMINATE',
+                                last_error_reason = COALESCE(last_error_reason, 'LEASE_EXPIRED_BEFORE_TX2'),
+                                updated_at = :now
+                            WHERE id IN (
+                                SELECT id FROM dlt_deck_messages
+                                WHERE status = 'CLAIMED' AND lease_expires_at < :now
+                                ORDER BY lease_expires_at ASC
+                                FOR UPDATE SKIP LOCKED
+                                LIMIT :limit
+                            )
+                            RETURNING *
+                            """)
+                    .param("now", nowTs)
+                    .param("limit", safeLimit)
+                    .query(JdbcDltMessageRepository::mapSummary)
+                    .list());
+            return result == null ? List.of() : result;
+        }
+
         List<DltMessageSummary> result = txTemplate.execute(_ -> {
             List<DltMessageSummary> expired = jdbcClient
                     .sql("""
@@ -584,7 +802,7 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                             LIMIT :limit
                             """)
                     .param("now", nowTs)
-                    .param("limit", Math.clamp(limit, 1, 500))
+                    .param("limit", safeLimit)
                     .query(JdbcDltMessageRepository::mapSummary)
                     .list();
             List<DltMessageSummary> transitioned = new ArrayList<>();
@@ -593,6 +811,7 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                         .sql("""
                                 UPDATE dlt_deck_messages
                                 SET status = 'INDETERMINATE',
+                                    last_error_reason = COALESCE(last_error_reason, 'LEASE_EXPIRED_BEFORE_TX2'),
                                     updated_at = :now
                                 WHERE id = :id AND status = 'CLAIMED' AND fencing_token = :token
                                 """)
@@ -622,10 +841,12 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                                 SET status = :targetStatus,
                                     lease_owner = NULL,
                                     lease_expires_at = NULL,
+                                    last_error_reason = CASE WHEN :clearErr = true THEN NULL ELSE last_error_reason END,
                                     updated_at = :now
                                 WHERE id = :id AND status IN ('INDETERMINATE', 'BLOCKED_BY_PRIOR_KEY_FAILURE', 'QUARANTINED')
                                 """)
                         .param("targetStatus", targetStatus.name())
+                        .param("clearErr", targetStatus == MessageStatus.NEW)
                         .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
                         .param("id", messageId)
                         .update()
@@ -688,6 +909,52 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
         return deleted == null ? 0 : deleted;
     }
 
+    @Override
+    public int purgeOlderThan(Instant cutoff, Set<MessageStatus> eligibleStatuses, int batchLimit) {
+        if (eligibleStatuses.isEmpty()) {
+            return 0;
+        }
+        List<MessageStatus> statusList = List.copyOf(eligibleStatuses);
+        StringBuilder placeholders = new StringBuilder();
+        for (int i = 0; i < statusList.size(); i++) {
+            if (i > 0) {
+                placeholders.append(", ");
+            }
+            placeholders.append(":st").append(i);
+        }
+        String sql = """
+                DELETE FROM dlt_deck_messages
+                WHERE id IN (
+                    SELECT id FROM dlt_deck_messages
+                    WHERE ingested_at < :cutoff
+                      AND status IN (%s)
+                    ORDER BY ingested_at ASC
+                    LIMIT :limit
+                )
+                """.formatted(placeholders);
+        Integer deleted = txTemplate.execute(_ -> {
+            JdbcClient.StatementSpec spec = jdbcClient
+                    .sql(sql)
+                    .param("cutoff", Timestamp.from(AuditHashChain.normalizeTimestamp(cutoff)))
+                    .param("limit", Math.clamp(batchLimit, 1, 5000));
+            for (int i = 0; i < statusList.size(); i++) {
+                spec = spec.param("st" + i, statusList.get(i).name());
+            }
+            return spec.update();
+        });
+        return deleted == null ? 0 : deleted;
+    }
+
+    private static @Nullable String truncateReason(@Nullable String reason) {
+        if (reason == null || reason.isBlank()) {
+            return null;
+        }
+        String trimmed = reason.trim();
+        return trimmed.length() <= MAX_ERROR_REASON_LENGTH
+                ? trimmed
+                : trimmed.substring(0, MAX_ERROR_REASON_LENGTH);
+    }
+
     private String serializeHeaders(Map<String, String> headers) {
         try {
             return jsonMapper.writeValueAsString(headers);
@@ -730,7 +997,8 @@ public final class JdbcDltMessageRepository implements DltMessageRepository {
                 readNullableInt(rs, "published_partition"),
                 readNullableLong(rs, "published_offset"),
                 readInstant(rs, "ingested_at"),
-                readInstant(rs, "updated_at"));
+                readInstant(rs, "updated_at"),
+                rs.getString("last_error_reason"));
     }
 
     private static FingerprintCluster mapCluster(ResultSet rs, int rowNum) throws SQLException {

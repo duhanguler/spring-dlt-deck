@@ -176,6 +176,36 @@ public final class JdbcStripeLeaseStore implements StripeLeaseStore {
     }
 
     @Override
+    public int resumePausedStripes(UUID planId) {
+        Integer updated = txTemplate.execute(_ -> jdbcClient
+                .sql("""
+                        UPDATE dlt_deck_plan_stripes
+                        SET status = 'PENDING',
+                            lease_owner = NULL,
+                            lease_expires_at = NULL
+                        WHERE plan_id = :planId AND status = 'PAUSED'
+                        """)
+                .param("planId", planId)
+                .update());
+        return updated == null ? 0 : updated;
+    }
+
+    @Override
+    public boolean hasWorkableStripes(UUID planId, Instant now) {
+        Long count = jdbcClient
+                .sql("""
+                        SELECT COUNT(*) FROM dlt_deck_plan_stripes
+                        WHERE plan_id = :planId
+                          AND (status = 'PENDING' OR (status = 'ACTIVE' AND lease_expires_at < :now))
+                        """)
+                .param("planId", planId)
+                .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
+                .query(Long.class)
+                .single();
+        return count != null && count > 0;
+    }
+
+    @Override
     public List<PlanStripeLease> findStripes(UUID planId) {
         return jdbcClient
                 .sql("SELECT * FROM dlt_deck_plan_stripes WHERE plan_id = :planId ORDER BY stripe_id ASC")

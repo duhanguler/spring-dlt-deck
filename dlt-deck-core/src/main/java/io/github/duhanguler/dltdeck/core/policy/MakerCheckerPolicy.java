@@ -10,6 +10,7 @@ import io.github.duhanguler.dltdeck.core.model.ReplayPlanStatus;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -27,6 +28,32 @@ public final class MakerCheckerPolicy {
             int rateLimitPerSec,
             int maxRecords,
             int snapshotCount) {
+        return computePlanSpecHash(
+                name,
+                fingerprintFilter,
+                dltTopicFilter,
+                targetTopic,
+                orderingMode,
+                payloadPatchJson,
+                rateLimitPerSec,
+                maxRecords,
+                snapshotCount,
+                null,
+                null);
+    }
+
+    public String computePlanSpecHash(
+            String name,
+            @Nullable String fingerprintFilter,
+            @Nullable String dltTopicFilter,
+            String targetTopic,
+            ReplayOrderingMode orderingMode,
+            @Nullable String payloadPatchJson,
+            int rateLimitPerSec,
+            int maxRecords,
+            int snapshotCount,
+            @Nullable UUID targetMessageId,
+            @Nullable String keyFingerprintFilter) {
         StringBuilder canonical = new StringBuilder(256);
         appendField(canonical, name);
         appendField(canonical, fingerprintFilter);
@@ -37,6 +64,11 @@ public final class MakerCheckerPolicy {
         appendField(canonical, Integer.toString(rateLimitPerSec));
         appendField(canonical, Integer.toString(maxRecords));
         appendField(canonical, Integer.toString(snapshotCount));
+        // Preserves bit-exact v0.1.0 planSpecHash when neither v0.2.0 targeted filter is set.
+        if (targetMessageId != null || keyFingerprintFilter != null) {
+            appendField(canonical, targetMessageId == null ? null : targetMessageId.toString());
+            appendField(canonical, keyFingerprintFilter);
+        }
         return ExceptionFingerprinter.sha256Hex(canonical.toString());
     }
 
@@ -50,7 +82,9 @@ public final class MakerCheckerPolicy {
                 plan.payloadPatchJson(),
                 plan.rateLimitPerSec(),
                 plan.maxRecords(),
-                plan.snapshotCount());
+                plan.snapshotCount(),
+                plan.targetMessageId(),
+                plan.keyFingerprintFilter());
     }
 
     public void verifyApprovalAllowed(ReplayPlan plan, ActorContext approver, @Nullable String expectedSpecHash) {
@@ -71,6 +105,10 @@ public final class MakerCheckerPolicy {
                     "Replay plan " + plan.id() + " is in status " + plan.status() + " and cannot be approved");
         }
 
+        verifyPlanSpecIntegrity(plan, expectedSpecHash);
+    }
+
+    public void verifyPlanSpecIntegrity(ReplayPlan plan, @Nullable String expectedSpecHash) {
         String actualHash = computePlanSpecHash(plan);
         if (!constantTimeEquals(actualHash, plan.planSpecHash())) {
             throw new PlanConflictException(
