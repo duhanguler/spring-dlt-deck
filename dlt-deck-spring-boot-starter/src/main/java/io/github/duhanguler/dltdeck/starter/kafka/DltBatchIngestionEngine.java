@@ -3,11 +3,15 @@ package io.github.duhanguler.dltdeck.starter.kafka;
 import io.github.duhanguler.dltdeck.core.codec.PayloadCodec;
 import io.github.duhanguler.dltdeck.core.fingerprint.ExceptionFingerprinter;
 import io.github.duhanguler.dltdeck.core.jfr.DltIngestionBatchEvent;
+import io.github.duhanguler.dltdeck.core.model.DltAlertEvent;
 import io.github.duhanguler.dltdeck.core.model.FailureCategory;
 import io.github.duhanguler.dltdeck.core.model.IngestedDltMessage;
 import io.github.duhanguler.dltdeck.core.model.MessageStatus;
+import io.github.duhanguler.dltdeck.core.model.ReplayPlan;
+import io.github.duhanguler.dltdeck.core.model.ReplayPlanStatus;
 import io.github.duhanguler.dltdeck.core.policy.TargetTopicGuard;
 import io.github.duhanguler.dltdeck.core.spi.BlastRadiusCoordinator;
+import io.github.duhanguler.dltdeck.core.spi.DltDeckAlertNotifier;
 import io.github.duhanguler.dltdeck.core.spi.DltMessageRepository;
 import io.github.duhanguler.dltdeck.core.spi.ReplayPlanRepository;
 import io.github.duhanguler.dltdeck.core.spi.StripeLeaseStore;
@@ -73,6 +77,8 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
     private static final HexFormat LOWER_HEX = HexFormat.of();
     private static final long INITIAL_BACKOFF_MS = 1_000L;
     private static final long MAX_BACKOFF_MS = 30_000L;
+    private static final long SPIKE_WINDOW_MS = 60_000L;
+    private static final int MAX_SPIKE_BUCKETS = 4096;
 
     private final Map<String, Object> baseConsumerProps;
     private final AdminClient adminClient;
@@ -93,9 +99,11 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
     private final AtomicReference<@Nullable Instant> lastErrorAt = new AtomicReference<>();
     private final Map<String, Long> topicLag = new ConcurrentHashMap<>();
     private final Set<String> subscribedTopics = ConcurrentHashMap.newKeySet();
+    private final Map<String, SpikeCounter> spikeCounters = new ConcurrentHashMap<>();
 
     private volatile @Nullable Consumer<byte[], byte[]> activeConsumer;
     private volatile @Nullable Runnable onBatchIngested;
+    private volatile DltDeckAlertNotifier alertNotifier = DltDeckAlertNotifier.NO_OP;
     private volatile CountDownLatch shutdownLatch = new CountDownLatch(0);
 
     public DltBatchIngestionEngine(
@@ -125,6 +133,10 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
 
     public void setOnBatchIngested(@Nullable Runnable onBatchIngested) {
         this.onBatchIngested = onBatchIngested;
+    }
+
+    public void setAlertNotifier(@Nullable DltDeckAlertNotifier alertNotifier) {
+        this.alertNotifier = alertNotifier == null ? DltDeckAlertNotifier.NO_OP : alertNotifier;
     }
 
     @Override
@@ -270,12 +282,26 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
                                 ex.getClass().getSimpleName());
                     }
                     int errCount = consecutiveErrors.incrementAndGet();
-                    lastErrorAt.set(Instant.now(clock));
+                    Instant errorNow = Instant.now(clock);
+                    lastErrorAt.set(errorNow);
                     log.error(
                             "Transient error in spring-dlt-deck ingestion loop (consecutiveErrors={}); retrying in {} ms",
                             errCount,
                             backoffMs,
                             ex);
+                    if (errCount >= 3) {
+                        emitAlert(new DltAlertEvent(
+                                UUID.randomUUID(),
+                                DltAlertEvent.AlertType.INGESTION_DEGRADED,
+                                DltAlertEvent.AlertSeverity.CRITICAL,
+                                "ingestion-degraded:" + properties.getPodId(),
+                                "DLT ingestion degraded on pod " + properties.getPodId(),
+                                "Ingestion loop hit " + errCount + " consecutive errors: " + ex.getClass().getSimpleName(),
+                                null,
+                                null,
+                                Map.of("podId", properties.getPodId(), "consecutiveErrors", Integer.toString(errCount)),
+                                errorNow));
+                    }
                     sleepInterruptible(backoffMs);
                     backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2L);
                 } finally {
@@ -431,6 +457,7 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
                     reDltCount++;
                     handleCorrelatedReDlt(msg, now);
                 }
+                trackClusterSpike(msg, now);
             }
 
             consumer.commitSync(offsetsToCommit);
@@ -504,30 +531,119 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
             return;
         }
         planRepository.incrementCounters(planId, 0, 0, 0, 0, 0, 1);
-        var decision = blastRadiusCoordinator.recordCorrelatedReDlt(planId);
-        if (decision.tripped()) {
-            boolean paused = planRepository.updateStatus(
-                    planId,
-                    io.github.duhanguler.dltdeck.core.model.ReplayPlanStatus.RUNNING,
-                    io.github.duhanguler.dltdeck.core.model.ReplayPlanStatus.PAUSED_BLAST_RADIUS,
-                    null);
-            if (!paused) {
-                planRepository.updateStatus(
-                        planId,
-                        io.github.duhanguler.dltdeck.core.model.ReplayPlanStatus.APPROVED,
-                        io.github.duhanguler.dltdeck.core.model.ReplayPlanStatus.PAUSED_BLAST_RADIUS,
-                        null);
+
+        ReplayPlan plan = planRepository.findById(planId).orElse(null);
+        if (plan != null && plan.status().isCanaryActive()) {
+            int reDltDelta = Math.max(0, plan.totalReDlt() - plan.canaryBaselineReDlt());
+            int canaryErrors = reDltDelta + plan.totalFailed() + plan.totalIndeterminate();
+            if (canaryErrors > plan.canaryMaxFailures()) {
+                boolean paused = planRepository.updateStatus(
+                        planId, plan.status(), ReplayPlanStatus.PAUSED_BLAST_RADIUS, null);
+                if (paused) {
+                    stripeLeaseStore.pauseAllStripes(planId);
+                    log.warn(
+                            "Canary zero-tolerance gate tripped on correlated re-DLT for plan {}: errors={} > maxAllowed={}",
+                            planId,
+                            canaryErrors,
+                            plan.canaryMaxFailures());
+                    emitAlert(new DltAlertEvent(
+                            UUID.randomUUID(),
+                            DltAlertEvent.AlertType.PLAN_CANARY_FAILED,
+                            DltAlertEvent.AlertSeverity.CRITICAL,
+                            "canary-failed:" + planId,
+                            "Canary failed on re-DLT for plan '" + plan.name() + "'",
+                            "Correlated re-DLT arrived during " + plan.status() + " (errors=" + canaryErrors
+                                    + ", maxAllowed=" + plan.canaryMaxFailures() + "). Plan paused fail-closed.",
+                            msg.dltTopic(),
+                            planId,
+                            Map.of(
+                                    "planName", plan.name(),
+                                    "observedErrors", Integer.toString(canaryErrors),
+                                    "maxAllowed", Integer.toString(plan.canaryMaxFailures())),
+                            now));
+                }
             }
-            stripeLeaseStore.pauseAllStripes(planId);
-            log.warn(
-                    "Blast-radius circuit tripped for plan {}: ratio={} >= {}",
-                    planId,
-                    decision.observedRatio(),
-                    decision.thresholdRatio());
+        } else {
+            var decision = blastRadiusCoordinator.recordCorrelatedReDlt(planId);
+            if (decision.tripped()) {
+                boolean paused = planRepository.updateStatus(
+                        planId, ReplayPlanStatus.RUNNING, ReplayPlanStatus.PAUSED_BLAST_RADIUS, null);
+                if (!paused) {
+                    paused = planRepository.updateStatus(
+                            planId, ReplayPlanStatus.APPROVED, ReplayPlanStatus.PAUSED_BLAST_RADIUS, null);
+                }
+                stripeLeaseStore.pauseAllStripes(planId);
+                log.warn(
+                        "Blast-radius circuit tripped for plan {}: ratio={} >= {}",
+                        planId,
+                        decision.observedRatio(),
+                        decision.thresholdRatio());
+                if (paused) {
+                    emitAlert(new DltAlertEvent(
+                            UUID.randomUUID(),
+                            DltAlertEvent.AlertType.BLAST_RADIUS_TRIPPED,
+                            DltAlertEvent.AlertSeverity.CRITICAL,
+                            "blast-radius:" + planId,
+                            "Blast-radius circuit breaker tripped for plan " + planId,
+                            "Observed re-DLT ratio " + decision.observedRatio() + " >= threshold "
+                                    + decision.thresholdRatio() + ". Plan paused automatically.",
+                            msg.dltTopic(),
+                            planId,
+                            Map.of(
+                                    "observedRatio", Double.toString(decision.observedRatio()),
+                                    "thresholdRatio", Double.toString(decision.thresholdRatio())),
+                            now));
+                }
+            }
         }
         String origin = msg.headers().get("x-dlt-deck-origin-coords");
         if (origin != null) {
             parseAndMarkReDlt(origin, now);
+        }
+    }
+
+    private void trackClusterSpike(IngestedDltMessage msg, Instant now) {
+        int threshold = properties.getAlerts().getClusterSpikeThreshold();
+        if (threshold <= 0) {
+            return;
+        }
+        long nowMs = now.toEpochMilli();
+        if (spikeCounters.size() >= MAX_SPIKE_BUCKETS) {
+            spikeCounters.entrySet().removeIf(e -> nowMs - e.getValue().windowStartMs() > SPIKE_WINDOW_MS);
+        }
+        String key = msg.dltTopic() + "|" + msg.fingerprint();
+        SpikeCounter counter = spikeCounters.compute(key, (_, prev) -> {
+            if (prev == null || nowMs - prev.windowStartMs() > SPIKE_WINDOW_MS) {
+                return new SpikeCounter(nowMs, 1);
+            }
+            return new SpikeCounter(prev.windowStartMs(), prev.count() + 1);
+        });
+        if (counter != null && counter.count() >= threshold) {
+            emitAlert(new DltAlertEvent(
+                    UUID.randomUUID(),
+                    DltAlertEvent.AlertType.CLUSTER_SPIKE,
+                    DltAlertEvent.AlertSeverity.WARN,
+                    "spike:" + msg.dltTopic() + ":" + msg.fingerprint(),
+                    "DLT spike detected on " + msg.dltTopic(),
+                    "Cluster " + msg.fingerprint().substring(0, Math.min(12, msg.fingerprint().length()))
+                            + " (" + (msg.exceptionFqcn() == null ? "UnknownException" : msg.exceptionFqcn())
+                            + ") reached " + counter.count() + " failures in 60s (threshold=" + threshold + "): "
+                            + (msg.sampleMessage() == null ? "" : msg.sampleMessage()),
+                    msg.dltTopic(),
+                    null,
+                    Map.of(
+                            "fingerprint", msg.fingerprint(),
+                            "failureCategory", msg.failureCategory().name(),
+                            "windowCount", Integer.toString(counter.count())),
+                    now));
+        }
+    }
+
+    private void emitAlert(DltAlertEvent event) {
+        try {
+            alertNotifier.notify(event);
+        } catch (Exception ex) {
+            log.debug("Alert notification skipped: {}", ex.getMessage());
         }
     }
 
@@ -607,4 +723,6 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
             remaining -= step;
         }
     }
+
+    private record SpikeCounter(long windowStartMs, int count) {}
 }

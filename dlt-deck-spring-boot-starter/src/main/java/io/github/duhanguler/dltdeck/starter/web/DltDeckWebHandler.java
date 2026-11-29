@@ -178,6 +178,36 @@ public final class DltDeckWebHandler {
         });
     }
 
+    public ServerResponse bulkDiscard(ServerRequest request) {
+        return guarded(request, () -> {
+            BulkDiscardBody body = readJsonBody(request, BulkDiscardBody.class);
+            var result = service.bulkDiscardMessages(new DltDeckControlPlaneService.BulkDiscardRequest(
+                    body.messageIds(), body.dltTopic(), body.fingerprint(), body.limit(), body.reason()));
+            return jsonOk(result);
+        });
+    }
+
+    public ServerResponse bulkResolve(ServerRequest request) {
+        return guarded(request, () -> {
+            BulkResolveBody body = readJsonBody(request, BulkResolveBody.class);
+            if (body.targetStatus() == null) {
+                throw new ValidationDomainException("TARGET_STATUS_REQUIRED", "targetStatus is required");
+            }
+            var result = service.bulkResolveIndeterminate(new DltDeckControlPlaneService.BulkResolveRequest(
+                    body.messageIds(),
+                    body.dltTopic(),
+                    body.fingerprint(),
+                    body.limit(),
+                    body.targetStatus(),
+                    body.justification()));
+            return jsonOk(result);
+        });
+    }
+
+    public ServerResponse sendTestAlert(ServerRequest request) {
+        return guarded(request, () -> jsonOk(service.sendTestAlert()));
+    }
+
     public ServerResponse exportCsv(ServerRequest request) {
         return guarded(request, () -> {
             String topic = request.param("dltTopic").orElse(null);
@@ -217,7 +247,10 @@ public final class DltDeckWebHandler {
                     body.maxRecords(),
                     body.targetMessageId(),
                     body.messageKeyFilter(),
-                    body.keyFingerprintFilter()));
+                    body.keyFingerprintFilter(),
+                    body.canaryCount(),
+                    body.canarySoakSeconds(),
+                    body.canaryMaxFailures()));
             return jsonStatus(HttpStatus.CREATED, plan);
         });
     }
@@ -251,9 +284,10 @@ public final class DltDeckWebHandler {
         return guarded(request, () -> {
             UUID id = parseUuidPath(request, "id");
             ResumePlanBody body =
-                    readOptionalJsonBody(request, ResumePlanBody.class, new ResumePlanBody(null, null, true));
+                    readOptionalJsonBody(request, ResumePlanBody.class, new ResumePlanBody(null, null, true, false));
             boolean async = body.executeAsync() == null || body.executeAsync();
-            return jsonOk(service.resumeReplayPlan(id, body.expectedSpecHash(), body.justification(), async));
+            boolean skipCanary = Boolean.TRUE.equals(body.skipCanary());
+            return jsonOk(service.resumeReplayPlan(id, body.expectedSpecHash(), body.justification(), async, skipCanary));
         });
     }
 
@@ -467,10 +501,31 @@ public final class DltDeckWebHandler {
             @Nullable Integer maxRecords,
             @Nullable UUID targetMessageId,
             @Nullable String messageKeyFilter,
-            @Nullable String keyFingerprintFilter) {}
+            @Nullable String keyFingerprintFilter,
+            @Nullable Integer canaryCount,
+            @Nullable Integer canarySoakSeconds,
+            @Nullable Integer canaryMaxFailures) {}
 
     public record ApprovePlanBody(@Nullable String expectedSpecHash, @Nullable Boolean executeAsync) {}
 
     public record ResumePlanBody(
-            @Nullable String expectedSpecHash, @Nullable String justification, @Nullable Boolean executeAsync) {}
+            @Nullable String expectedSpecHash,
+            @Nullable String justification,
+            @Nullable Boolean executeAsync,
+            @Nullable Boolean skipCanary) {}
+
+    public record BulkDiscardBody(
+            java.util.@Nullable List<UUID> messageIds,
+            @Nullable String dltTopic,
+            @Nullable String fingerprint,
+            @Nullable Integer limit,
+            @Nullable String reason) {}
+
+    public record BulkResolveBody(
+            java.util.@Nullable List<UUID> messageIds,
+            @Nullable String dltTopic,
+            @Nullable String fingerprint,
+            @Nullable Integer limit,
+            @Nullable MessageStatus targetStatus,
+            @Nullable String justification) {}
 }

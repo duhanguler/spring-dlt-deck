@@ -11,12 +11,14 @@ import io.github.duhanguler.dltdeck.core.patch.JsonPayloadPatcher;
 import io.github.duhanguler.dltdeck.core.policy.ReplayHeaderSanitizer;
 import io.github.duhanguler.dltdeck.core.spi.DltDryRunHandler;
 import io.github.duhanguler.dltdeck.core.spi.DltMessageRepository;
+import io.github.duhanguler.dltdeck.core.spi.SchemaRegistryInspector;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -34,7 +36,8 @@ import tools.jackson.databind.json.JsonMapper;
 /**
  * Honest 3-Tier Dry-Run engine:
  * <ul>
- *   <li><b>Tier 1 (Always Side-Effect Free):</b> optional RFC 7396 merge patch + JSON parse + format/schema checks + optional Jakarta Bean Validation.</li>
+ *   <li><b>Tier 1 (Always Side-Effect Free):</b> optional RFC 7396 merge patch + JSON parse + format/schema checks
+ *       + optional Schema Registry compatibility/drift validation + optional Jakarta Bean Validation.</li>
  *   <li><b>Tier 2 (Explicit Opt-In SPI):</b> executes user-registered {@link DltDryRunHandler} beans with Virtual-Thread timeout isolation.</li>
  *   <li><b>Tier 3 (Canary Replay):</b> publishes a single sanitized record to a validated {@code *.canary} topic.</li>
  * </ul>
@@ -50,6 +53,7 @@ public final class TieredDryRunService {
     private final TargetTopicValidator targetTopicValidator;
     private final ReplayHeaderSanitizer headerSanitizer;
     private final KafkaTemplate<byte[], byte[]> kafkaTemplate;
+    private final SchemaRegistryInspector schemaRegistryInspector;
 
     public TieredDryRunService(
             DltMessageRepository messageRepository,
@@ -61,6 +65,30 @@ public final class TieredDryRunService {
             TargetTopicValidator targetTopicValidator,
             ReplayHeaderSanitizer headerSanitizer,
             KafkaTemplate<byte[], byte[]> kafkaTemplate) {
+        this(
+                messageRepository,
+                payloadPatcher,
+                payloadCodec,
+                jsonMapper,
+                validator,
+                dryRunHandlers,
+                targetTopicValidator,
+                headerSanitizer,
+                kafkaTemplate,
+                SchemaRegistryInspector.NO_OP);
+    }
+
+    public TieredDryRunService(
+            DltMessageRepository messageRepository,
+            JsonPayloadPatcher payloadPatcher,
+            PayloadCodec payloadCodec,
+            JsonMapper jsonMapper,
+            @Nullable Validator validator,
+            List<DltDryRunHandler> dryRunHandlers,
+            TargetTopicValidator targetTopicValidator,
+            ReplayHeaderSanitizer headerSanitizer,
+            KafkaTemplate<byte[], byte[]> kafkaTemplate,
+            @Nullable SchemaRegistryInspector schemaRegistryInspector) {
         this.messageRepository = messageRepository;
         this.payloadPatcher = payloadPatcher;
         this.payloadCodec = payloadCodec;
@@ -70,6 +98,8 @@ public final class TieredDryRunService {
         this.targetTopicValidator = targetTopicValidator;
         this.headerSanitizer = headerSanitizer;
         this.kafkaTemplate = kafkaTemplate;
+        this.schemaRegistryInspector =
+                schemaRegistryInspector == null ? SchemaRegistryInspector.NO_OP : schemaRegistryInspector;
     }
 
     public DryRunOutcome executeDryRun(
@@ -100,7 +130,7 @@ public final class TieredDryRunService {
         }
 
         return switch (tier) {
-            case TIER_1_VALIDATE -> runTier1(detail, candidateBytes, validationTargetClass, diagnostics, startMs);
+            case TIER_1_VALIDATE -> runTier1(detail, targetTopic, candidateBytes, validationTargetClass, diagnostics, startMs);
             case TIER_2_HANDLER_SPI -> runTier2(detail, targetTopic, candidateBytes, diagnostics, startMs);
             case TIER_3_CANARY -> runTier3Canary(detail, targetTopic, candidateBytes, diagnostics, startMs);
         };
@@ -108,6 +138,7 @@ public final class TieredDryRunService {
 
     private DryRunOutcome runTier1(
             DltMessageDetail detail,
+            @Nullable String targetTopic,
             byte @Nullable [] candidateBytes,
             @Nullable Class<?> targetClass,
             List<String> diagnostics,
@@ -115,7 +146,29 @@ public final class TieredDryRunService {
         PayloadCodec.DecodedPayload decoded = payloadCodec.decode(candidateBytes, detail.headers(), false);
         diagnostics.add("Detected format: " + decoded.format() + " (" + decoded.sizeBytes() + " bytes, patchable=" + decoded.patchable() + ")");
         if (decoded.schemaId() != null) {
-            diagnostics.add("Confluent Schema Registry ID: " + decoded.schemaId());
+            diagnostics.add("Schema Registry ID: " + decoded.schemaId());
+        }
+
+        String effectiveTarget = (targetTopic != null && !targetTopic.isBlank())
+                ? targetTopic.trim()
+                : detail.summary().originalTopic();
+        Optional<SchemaRegistryInspector.SchemaValidationResult> schemaValidation =
+                schemaRegistryInspector.validateForTarget(candidateBytes, detail.headers(), effectiveTarget);
+        if (schemaValidation.isPresent()) {
+            SchemaRegistryInspector.SchemaValidationResult validation = schemaValidation.get();
+            diagnostics.add("Schema Registry: " + validation.summary());
+            diagnostics.addAll(validation.diagnostics());
+            if (!validation.compatible()) {
+                return new DryRunOutcome(
+                        DryRunTier.TIER_1_VALIDATE,
+                        false,
+                        validation.summary(),
+                        diagnostics,
+                        null,
+                        null,
+                        null,
+                        elapsed(startMs));
+            }
         }
 
         if (decoded.format() == PayloadFormat.JSON && candidateBytes != null) {

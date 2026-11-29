@@ -47,8 +47,12 @@ public class DltDeckObservabilityAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean
         DltDeckMetricsBinder dltDeckMetricsBinder(
-                DltBatchIngestionEngine ingestionEngine, DltDeckControlPlaneService service) {
-            return new DltDeckMetricsBinder(ingestionEngine, service);
+                DltBatchIngestionEngine ingestionEngine,
+                DltDeckControlPlaneService service,
+                org.springframework.beans.factory.ObjectProvider<
+                                io.github.duhanguler.dltdeck.starter.alert.AsyncDeduplicatingAlertDispatcher>
+                        alertDispatcherProvider) {
+            return new DltDeckMetricsBinder(ingestionEngine, service, alertDispatcherProvider.getIfAvailable());
         }
     }
 }

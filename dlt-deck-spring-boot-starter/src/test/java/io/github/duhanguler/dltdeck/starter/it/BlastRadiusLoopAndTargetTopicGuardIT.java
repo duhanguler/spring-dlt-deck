@@ -147,6 +147,8 @@ class BlastRadiusLoopAndTargetTopicGuardIT {
                     10, 10, 2, specHash, ReplayPlanStatus.RUNNING, true, "op", "approver", null,
                     0, 0, 0, 0, 0, 0, clock.instant(), clock.instant(), null));
             stripeStore.initializeStripes(planId, 2);
+            // Hold an active stripe lease so the distributed plan poller does not finalize the empty plan before re-DLTs arrive
+            stripeStore.acquireNextStripe(planId, "sim-active-pod", clock.instant().plusSeconds(60), clock.instant());
 
             // Publish 2 correlated re-DLT records (one also at replayHops=3 -> QUARANTINED!)
             for (int i = 0; i < 2; i++) {
