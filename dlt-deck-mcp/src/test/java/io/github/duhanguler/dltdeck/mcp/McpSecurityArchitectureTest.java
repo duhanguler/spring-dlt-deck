@@ -24,6 +24,9 @@ class McpSecurityArchitectureTest {
     private static final Set<String> FORBIDDEN_CONTROL_PLANE_METHODS = Set.of(
             "approveReplayPlan",
             "rejectReplayPlan",
+            "pauseReplayPlan",
+            "resumeReplayPlan",
+            "cancelReplayPlan",
             "executeApprovedPlan",
             "executePlan",
             "resolveIndeterminate",
@@ -31,7 +34,7 @@ class McpSecurityArchitectureTest {
 
     @ArchTest
     static final ArchRule mcpModuleCannotInvokePrivilegedApprovalOrMutationPaths = noClasses()
-            .should(new ArchCondition<>("call privileged approval/execution/resolution methods") {
+            .should(new ArchCondition<>("call privileged approval/execution/lifecycle/resolution methods") {
                 @Override
                 public void check(com.tngtech.archunit.core.domain.JavaClass item, ConditionEvents events) {
                     for (JavaMethodCall call : item.getMethodCallsFromSelf()) {
@@ -49,4 +52,10 @@ class McpSecurityArchitectureTest {
             .should()
             .dependOnClassesThat()
             .haveFullyQualifiedName("java.lang.ThreadLocal");
+
+    @ArchTest
+    static final ArchRule mcpNeverRegistersGlobalWebMvcConfigurer = noClasses()
+            .should()
+            .dependOnClassesThat()
+            .haveFullyQualifiedName("org.springframework.web.servlet.config.annotation.WebMvcConfigurer");
 }

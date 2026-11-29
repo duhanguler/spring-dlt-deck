@@ -22,7 +22,8 @@ public final class SharedContainers {
             .withStartupAttempts(2)
             .withReuse(false);
 
-    public static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka-native:4.0.0")
+    public static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka-native:4.2.0")
+            .withEnv("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS", "3")
             .withStartupTimeout(Duration.ofMinutes(2))
             .withStartupAttempts(2)
             .withReuse(false);
@@ -50,7 +51,9 @@ public final class SharedContainers {
 
     public static void truncateDltDeckTables(JdbcTemplate jdbc) {
         jdbc.execute("""
-                TRUNCATE TABLE dlt_deck_plan_stripes,
+                TRUNCATE TABLE dlt_deck_blast_radius_events,
+                               dlt_deck_idempotency_keys,
+                               dlt_deck_plan_stripes,
                                dlt_deck_replay_plans,
                                dlt_deck_payloads,
                                dlt_deck_messages,

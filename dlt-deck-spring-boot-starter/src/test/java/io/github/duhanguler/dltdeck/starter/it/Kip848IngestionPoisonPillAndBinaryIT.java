@@ -127,7 +127,9 @@ class Kip848IngestionPoisonPillAndBinaryIT {
             var service = new DltDeckControlPlaneService(
                     msgRepo,
                     planRepo,
+                    stripeStore,
                     auditRepo,
+                    blastGuard,
                     engine,
                     new KeyStripedReplayExecutor(
                             kafkaTemplate, msgRepo, planRepo, stripeStore, auditRepo,

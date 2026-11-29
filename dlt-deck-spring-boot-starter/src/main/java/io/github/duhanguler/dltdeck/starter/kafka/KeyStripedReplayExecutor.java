@@ -10,10 +10,10 @@ import io.github.duhanguler.dltdeck.core.model.ReplayPlan;
 import io.github.duhanguler.dltdeck.core.model.ReplayPlanStatus;
 import io.github.duhanguler.dltdeck.core.patch.JsonPayloadPatcher;
 import io.github.duhanguler.dltdeck.core.policy.AuditHashChain;
-import io.github.duhanguler.dltdeck.core.policy.BlastRadiusGuard;
 import io.github.duhanguler.dltdeck.core.policy.MakerCheckerPolicy;
 import io.github.duhanguler.dltdeck.core.policy.ReplayHeaderSanitizer;
 import io.github.duhanguler.dltdeck.core.spi.AuditLedgerRepository;
+import io.github.duhanguler.dltdeck.core.spi.BlastRadiusCoordinator;
 import io.github.duhanguler.dltdeck.core.spi.DltMessageRepository;
 import io.github.duhanguler.dltdeck.core.spi.ReplayPlanRepository;
 import io.github.duhanguler.dltdeck.core.spi.ReplayRateLimitCoordinator;
@@ -36,7 +36,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.header.internals.RecordHeader;
@@ -51,13 +50,18 @@ import org.springframework.resilience.annotation.ConcurrencyLimit;
 /**
  * Multi-pod Key-Striped Virtual-Thread Replay Executor.
  *
- * <p>Implements every production invariant from the v3/v4 specification:
+ * <p>Implements every production invariant (ADR-001, ADR-002, ADR-006):
  * <ol>
- *   <li>Deterministic stripe leasing ({@code dlt_deck_plan_stripes}) guaranteeing 1 pod per stripe.</li>
- *   <li>Two short DB transactions separated by Kafka I/O: TX1 claims + increments {@code fencing_token} and commits
- *       immediately; Kafka publish runs with ZERO DB connection held; TX2 marks {@code PUBLISHED} fenced by {@code fencing_token}.</li>
- *   <li>Per-Key Head-of-Line Barrier ({@code BLOCKED_BY_PRIOR_KEY_FAILURE}) when an earlier event for key {@code K} fails or becomes {@code INDETERMINATE}.</li>
- *   <li>Expired {@code CLAIMED} leases strictly transition to {@code INDETERMINATE} (never silently double-replayed).</li>
+ *   <li>Distributed plan coordinator poller: any idle pod joins {@code RUNNING}/{@code APPROVED} plans
+ *       and recovers expired stripes automatically on pod crashes.</li>
+ *   <li>Deterministic stripe leasing ({@code dlt_deck_plan_stripes}) using frozen {@code plan.stripeCount()}.</li>
+ *   <li>Two short DB transactions separated by Kafka I/O: TX1 atomically reserves plan {@code max_records} budget,
+ *       claims the record, and increments {@code fencing_token}; Kafka publish runs with ZERO DB connection held;
+ *       TX2 marks {@code PUBLISHED} / {@code FAILED_PUBLISH} / {@code INDETERMINATE} fenced by {@code fencing_token}.</li>
+ *   <li>Ambiguous Kafka send timeouts &amp; network drops transition strictly to {@code INDETERMINATE}
+ *       (never silently double-replayed).</li>
+ *   <li>Per-Key Head-of-Line Barrier ({@code BLOCKED_BY_PRIOR_KEY_FAILURE}) enforced both on failure
+ *       and in SQL eligibility queries.</li>
  *   <li>Periodic SHA-256 Batch Merkle-Root Audit Checkpoints.</li>
  * </ol>
  */
@@ -75,17 +79,22 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
     private final JsonPayloadPatcher payloadPatcher;
     private final ReplayHeaderSanitizer headerSanitizer;
     private final MakerCheckerPolicy makerCheckerPolicy;
-    private final BlastRadiusGuard blastRadiusGuard;
+    private final BlastRadiusCoordinator blastRadiusCoordinator;
     private final AuditHashChain auditHashChain;
     private final DltDeckProperties properties;
     private final Clock clock;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final Set<UUID> inFlightPlans = ConcurrentHashMap.newKeySet();
     private final ExecutorService stripeVirtualExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService planCoordinatorExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService sweeperScheduler =
             Executors.newSingleThreadScheduledExecutor(r -> Thread.ofVirtual().name("dlt-deck-sweeper").unstarted(r));
+    private final ScheduledExecutorService planPollerScheduler =
+            Executors.newSingleThreadScheduledExecutor(r -> Thread.ofVirtual().name("dlt-deck-plan-poller").unstarted(r));
 
     private volatile @Nullable FaultInjectionHook faultHook;
+    private volatile @Nullable Runnable onPlanProgressed;
 
     public KeyStripedReplayExecutor(
             KafkaTemplate<byte[], byte[]> kafkaTemplate,
@@ -98,7 +107,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             JsonPayloadPatcher payloadPatcher,
             ReplayHeaderSanitizer headerSanitizer,
             MakerCheckerPolicy makerCheckerPolicy,
-            BlastRadiusGuard blastRadiusGuard,
+            BlastRadiusCoordinator blastRadiusCoordinator,
             AuditHashChain auditHashChain,
             DltDeckProperties properties,
             Clock clock) {
@@ -112,7 +121,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         this.payloadPatcher = payloadPatcher;
         this.headerSanitizer = headerSanitizer;
         this.makerCheckerPolicy = makerCheckerPolicy;
-        this.blastRadiusGuard = blastRadiusGuard;
+        this.blastRadiusCoordinator = blastRadiusCoordinator;
         this.auditHashChain = auditHashChain;
         this.properties = properties;
         this.clock = clock;
@@ -122,6 +131,10 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         this.faultHook = faultHook;
     }
 
+    public void setOnPlanProgressed(@Nullable Runnable onPlanProgressed) {
+        this.onPlanProgressed = onPlanProgressed;
+    }
+
     @Override
     public void start() {
         if (!running.compareAndSet(false, true)) {
@@ -129,6 +142,8 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         }
         long sweepMs = Math.max(1000L, properties.getReplay().getIndeterminateSweepInterval().toMillis());
         var _ = sweeperScheduler.scheduleWithFixedDelay(this::sweepExpiredLeasesSafely, sweepMs, sweepMs, TimeUnit.MILLISECONDS);
+        long pollMs = Math.max(250L, properties.getReplay().getPlanPollInterval().toMillis());
+        var _ = planPollerScheduler.scheduleWithFixedDelay(this::pollActivePlansSafely, pollMs, pollMs, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -137,14 +152,20 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             return;
         }
         sweeperScheduler.shutdownNow();
+        planPollerScheduler.shutdownNow();
+        planCoordinatorExecutor.shutdown();
         stripeVirtualExecutor.shutdown();
         try {
             if (!stripeVirtualExecutor.awaitTermination(15, TimeUnit.SECONDS)) {
                 stripeVirtualExecutor.shutdownNow();
             }
+            if (!planCoordinatorExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                planCoordinatorExecutor.shutdownNow();
+            }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             stripeVirtualExecutor.shutdownNow();
+            planCoordinatorExecutor.shutdownNow();
         }
     }
 
@@ -159,10 +180,56 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
     }
 
     /**
-     * Executes an approved replay plan using deterministic multi-pod stripe leasing and Virtual Threads.
+     * Discovers {@code RUNNING} and {@code APPROVED} plans with workable (PENDING or expired-lease ACTIVE)
+     * stripes so any pod in the cluster collaborates on stripe execution and automatically recovers pod crashes.
+     */
+    public int pollActivePlansOnce() {
+        Instant now = Instant.now(clock);
+        List<ReplayPlan> candidates = new ArrayList<>();
+        candidates.addAll(planRepository.findByStatus(ReplayPlanStatus.RUNNING));
+        candidates.addAll(planRepository.findByStatus(ReplayPlanStatus.APPROVED));
+
+        int dispatched = 0;
+        for (ReplayPlan plan : candidates) {
+            UUID planId = plan.id();
+            if (inFlightPlans.contains(planId)) {
+                continue;
+            }
+            boolean workable = plan.status() == ReplayPlanStatus.APPROVED
+                    || stripeLeaseStore.hasWorkableStripes(planId, now);
+            if (!workable) {
+                continue;
+            }
+            if (inFlightPlans.add(planId)) {
+                dispatched++;
+                var _ = planCoordinatorExecutor.submit(() -> {
+                    try {
+                        executePlanInternal(planId, properties.getPodId());
+                    } catch (Exception ex) {
+                        log.warn("Background execution for plan {} exited with error: {}", planId, ex.getMessage());
+                    } finally {
+                        inFlightPlans.remove(planId);
+                    }
+                });
+            }
+        }
+        return dispatched;
+    }
+
+    /**
+     * Executes an approved or running replay plan using deterministic multi-pod stripe leasing and Virtual Threads.
      */
     @ConcurrencyLimit(4)
     public ReplayPlan executePlan(UUID planId, String workerPodId) {
+        inFlightPlans.add(planId);
+        try {
+            return executePlanInternal(planId, workerPodId);
+        } finally {
+            inFlightPlans.remove(planId);
+        }
+    }
+
+    private ReplayPlan executePlanInternal(UUID planId, String workerPodId) {
         ReplayPlan plan = planRepository
                 .findById(planId)
                 .orElseThrow(() -> new io.github.duhanguler.dltdeck.core.exception.NotFoundException(
@@ -171,17 +238,16 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         makerCheckerPolicy.verifyExecutionIntegrity(plan);
         targetTopicValidator.validateReplayTarget(plan.targetTopic());
 
-        int stripeCount = Math.max(1, properties.getReplay().getStripeCount());
+        int stripeCount = Math.max(1, plan.stripeCount());
         stripeLeaseStore.initializeStripes(planId, stripeCount);
         planRepository.updateStatus(planId, ReplayPlanStatus.APPROVED, ReplayPlanStatus.RUNNING, null);
 
         int concurrency = Math.min(stripeCount, Math.max(1, properties.getReplay().getMaxConcurrentStripes()));
-        AtomicInteger remainingBudget = new AtomicInteger(plan.maxRecords());
         List<Future<?>> futures = new ArrayList<>(concurrency);
         for (int i = 0; i < concurrency; i++) {
             int workerIdx = i;
             futures.add(stripeVirtualExecutor.submit(
-                    () -> runStripeWorkerLoop(plan, workerPodId + "-w" + workerIdx, stripeCount, remainingBudget)));
+                    () -> runStripeWorkerLoop(plan, workerPodId + "-w" + workerIdx, stripeCount)));
         }
         for (Future<?> f : futures) {
             try {
@@ -194,15 +260,19 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             }
         }
 
-        return finalizePlanIfAllStripesDone(planId);
+        ReplayPlan result = finalizePlanIfAllStripesDone(planId);
+        notifyPlanProgressed();
+        return result;
     }
 
-    private void runStripeWorkerLoop(
-            ReplayPlan plan, String leaseOwner, int stripeCount, AtomicInteger remainingBudget) {
+    private void runStripeWorkerLoop(ReplayPlan plan, String leaseOwner, int stripeCount) {
         UUID planId = plan.id();
-        while (remainingBudget.get() > 0) {
+        while (true) {
             ReplayPlan latest = planRepository.findById(planId).orElse(null);
             if (latest == null || latest.status() != ReplayPlanStatus.RUNNING) {
+                return;
+            }
+            if (latest.totalClaimed() >= latest.maxRecords()) {
                 return;
             }
             Instant now = Instant.now(clock);
@@ -213,57 +283,60 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                 return;
             }
             PlanStripeLease lease = leaseOpt.get();
-            processStripe(plan, lease, stripeCount, remainingBudget);
+            processStripe(plan, lease, stripeCount);
         }
     }
 
-    private void processStripe(
-            ReplayPlan plan, PlanStripeLease lease, int stripeCount, AtomicInteger remainingBudget) {
+    private void processStripe(ReplayPlan plan, PlanStripeLease lease, int stripeCount) {
         UUID planId = plan.id();
         Set<String> blockedKeysInStripe = ConcurrentHashMap.newKeySet();
         Set<UUID> attemptedInRun = ConcurrentHashMap.newKeySet();
         List<UUID> merkleBatch = new ArrayList<>();
         int merkleBatchSize = Math.max(1, properties.getReplay().getMerkleCheckpointBatchSize());
+        boolean preserveKeyOrder = plan.orderingMode() == ReplayOrderingMode.PRESERVE_KEY_ORDER;
         boolean stripePaused = false;
         boolean completedNormally = false;
 
         try {
-            while (remainingBudget.get() > 0) {
+            while (true) {
                 ReplayPlan latest = planRepository.findById(planId).orElse(null);
                 if (latest == null || latest.status() != ReplayPlanStatus.RUNNING) {
                     stripePaused = true;
                     break;
                 }
-                if (blastRadiusGuard.evaluate(planId).tripped()) {
+                int remainingBudget = Math.max(0, latest.maxRecords() - latest.totalClaimed());
+                if (remainingBudget <= 0) {
+                    break;
+                }
+                if (blastRadiusCoordinator.evaluate(planId).tripped()) {
                     planRepository.updateStatus(
                             planId, ReplayPlanStatus.RUNNING, ReplayPlanStatus.PAUSED_BLAST_RADIUS, null);
                     stripeLeaseStore.pauseAllStripes(planId);
                     stripePaused = true;
+                    notifyPlanProgressed();
                     break;
                 }
 
                 List<DltMessageSummary> candidates = messageRepository.findEligibleForStripe(
                         plan.dltTopicFilter(),
                         plan.fingerprintFilter(),
+                        plan.targetMessageId(),
+                        plan.keyFingerprintFilter(),
+                        preserveKeyOrder,
                         stripeCount,
                         lease.stripeId(),
-                        Math.min(50, Math.max(1, remainingBudget.get())));
+                        Math.min(50, remainingBudget));
                 if (candidates.isEmpty()) {
                     break;
                 }
 
                 boolean madeProgress = false;
                 for (DltMessageSummary candidate : candidates) {
-                    if (remainingBudget.get() <= 0) {
-                        break;
-                    }
                     if (!attemptedInRun.add(candidate.id())) {
                         continue;
                     }
                     String keyFp = candidate.keyFingerprint();
-                    if (plan.orderingMode() == ReplayOrderingMode.PRESERVE_KEY_ORDER
-                            && keyFp != null
-                            && blockedKeysInStripe.contains(keyFp)) {
+                    if (preserveKeyOrder && keyFp != null && blockedKeysInStripe.contains(keyFp)) {
                         int blocked = messageRepository.blockSubsequentForKey(
                                 planId, candidate.dltTopic(), keyFp, null, Instant.now(clock));
                         if (blocked > 0) {
@@ -275,30 +348,41 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                     madeProgress = true;
 
                     // Renew stripe lease proactively
-                    stripeLeaseStore.renewLease(
+                    boolean renewed = stripeLeaseStore.renewLease(
                             planId,
                             lease.stripeId(),
                             lease.leaseOwner() == null ? "" : lease.leaseOwner(),
                             lease.fencingToken(),
                             Instant.now(clock).plus(properties.getReplay().getStripeLeaseDuration()));
+                    if (!renewed) {
+                        stripePaused = true;
+                        break;
+                    }
 
                     // Acquire global/local rate-limit permit
                     acquireRateLimitPermit(planId, plan.rateLimitPerSec());
 
-                    // Short TX1: claim + fencing_token++ (commits IMMEDIATELY before Kafka I/O!)
+                    // Short TX1: atomically reserve plan budget + claim record + fencing_token++ (commits BEFORE Kafka I/O!)
                     Instant claimNow = Instant.now(clock);
                     Instant msgExpiry = claimNow.plus(properties.getReplay().getMessageLeaseDuration());
-                    Optional<DltMessageRepository.ClaimedMessage> claimedOpt = messageRepository.claimForReplay(
-                            candidate.id(),
-                            planId,
-                            lease.leaseOwner() == null ? properties.getPodId() : lease.leaseOwner(),
-                            msgExpiry,
-                            claimNow);
+                    Optional<DltMessageRepository.ClaimedMessage> claimedOpt =
+                            messageRepository.claimForReplayWithBudget(
+                                    candidate.id(),
+                                    planId,
+                                    lease.leaseOwner() == null ? properties.getPodId() : lease.leaseOwner(),
+                                    msgExpiry,
+                                    claimNow);
                     if (claimedOpt.isEmpty()) {
+                        ReplayPlan check = planRepository.findById(planId).orElse(null);
+                        if (check == null || check.status() != ReplayPlanStatus.RUNNING) {
+                            stripePaused = true;
+                            break;
+                        }
+                        if (check.totalClaimed() >= check.maxRecords()) {
+                            break;
+                        }
                         continue;
                     }
-                    remainingBudget.decrementAndGet();
-                    planRepository.incrementCounters(planId, 1, 0, 0, 0, 0, 0);
 
                     DltMessageRepository.ClaimedMessage claimed = claimedOpt.get();
                     DltMessageDetail detail = claimed.detail();
@@ -307,23 +391,27 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                     ReplayOutcome outcome = publishAndFinalizeTx2(plan, detail, fencingToken, lease.stripeId());
                     if (outcome == ReplayOutcome.PUBLISHED) {
                         merkleBatch.add(detail.summary().id());
-                        blastRadiusGuard.recordPublished(planId);
+                        blastRadiusCoordinator.recordPublished(planId);
                         if (merkleBatch.size() >= merkleBatchSize) {
                             flushMerkleCheckpoint(planId, merkleBatch);
                             merkleBatch.clear();
                         }
                     } else if (outcome == ReplayOutcome.FAILED_PUBLISH || outcome == ReplayOutcome.INDETERMINATE_CRASH) {
-                        if (plan.orderingMode() == ReplayOrderingMode.PRESERVE_KEY_ORDER && keyFp != null) {
+                        if (preserveKeyOrder && keyFp != null) {
                             blockedKeysInStripe.add(keyFp);
                             int blocked = messageRepository.blockSubsequentForKey(
-                                    planId, detail.summary().dltTopic(), keyFp, detail.summary().id(), Instant.now(clock));
+                                    planId,
+                                    detail.summary().dltTopic(),
+                                    keyFp,
+                                    detail.summary().id(),
+                                    Instant.now(clock));
                             if (blocked > 0) {
                                 planRepository.incrementCounters(planId, 0, 0, 0, 0, blocked, 0);
                             }
                         }
                     }
                 }
-                if (!madeProgress) {
+                if (stripePaused || !madeProgress) {
                     break;
                 }
             }
@@ -343,6 +431,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
         DltMessageSummary summary = detail.summary();
         UUID planId = plan.id();
         String outcomeLabel = "FAILED_PUBLISH";
+        boolean brokerAckReceived = false;
         try {
             byte[] payloadToSend = detail.payload();
             if (plan.payloadPatchJson() != null && !plan.payloadPatchJson().isBlank()) {
@@ -366,8 +455,11 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             }
 
             // Kafka I/O executes strictly OUTSIDE any database transaction!
-            SendResult<byte[], byte[]> sendResult = kafkaTemplate.send(producerRecord).get(10, TimeUnit.SECONDS);
+            long timeoutMs = Math.max(1000L, properties.getReplay().getPublishTimeout().toMillis());
+            SendResult<byte[], byte[]> sendResult =
+                    kafkaTemplate.send(producerRecord).get(timeoutMs, TimeUnit.MILLISECONDS);
             RecordMetadata metadata = sendResult.getRecordMetadata();
+            brokerAckReceived = true;
 
             if (hook != null && hook.simulateCrashAfterBrokerAckBeforeTx2(detail, fencingToken)) {
                 // Simulated pod crash after broker ACK and before TX2 DB commit:
@@ -390,10 +482,31 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             if (ex instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            log.warn("Replay publish failed for message {} (plan {}): {}", summary.id(), planId, ex.getMessage());
-            messageRepository.markFailedPublish(summary.id(), fencingToken, Instant.now(clock));
-            planRepository.incrementCounters(planId, 0, 0, 1, 0, 0, 0);
-            return ReplayOutcome.FAILED_PUBLISH;
+            KafkaPublishErrorClassifier.ClassifiedError classified =
+                    KafkaPublishErrorClassifier.classify(ex, brokerAckReceived);
+            if (classified.classification() == KafkaPublishErrorClassifier.Classification.DEFINITE_NOT_PUBLISHED) {
+                log.warn(
+                        "Definite pre-commit publish failure for message {} (plan {}): {}",
+                        summary.id(),
+                        planId,
+                        classified.reason());
+                messageRepository.markFailedPublish(
+                        summary.id(), fencingToken, classified.reason(), Instant.now(clock));
+                planRepository.incrementCounters(planId, 0, 0, 1, 0, 0, 0);
+                outcomeLabel = "FAILED_PUBLISH";
+                return ReplayOutcome.FAILED_PUBLISH;
+            }
+            log.warn(
+                    "Ambiguous publish failure for message {} (plan {}) — transitioning fail-closed to INDETERMINATE: {}",
+                    summary.id(),
+                    planId,
+                    classified.reason());
+            if (messageRepository.markIndeterminate(
+                    summary.id(), fencingToken, classified.reason(), Instant.now(clock))) {
+                planRepository.incrementCounters(planId, 0, 0, 0, 1, 0, 0);
+            }
+            outcomeLabel = "INDETERMINATE";
+            return ReplayOutcome.INDETERMINATE_CRASH;
         } finally {
             DltReplayRecordEvent jfr = new DltReplayRecordEvent();
             if (jfr.isEnabled()) {
@@ -426,10 +539,13 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
 
     private ReplayPlan finalizePlanIfAllStripesDone(UUID planId) {
         List<PlanStripeLease> stripes = stripeLeaseStore.findStripes(planId);
+        boolean noActiveStripes = !stripes.isEmpty()
+                && stripes.stream().noneMatch(s -> s.status() == PlanStripeLease.StripeStatus.ACTIVE);
         boolean allCompleted = !stripes.isEmpty()
                 && stripes.stream().allMatch(s -> s.status() == PlanStripeLease.StripeStatus.COMPLETED);
         ReplayPlan current = planRepository.findById(planId).orElseThrow();
-        if (allCompleted && current.status() == ReplayPlanStatus.RUNNING) {
+        boolean budgetExhausted = current.totalClaimed() >= current.maxRecords();
+        if (noActiveStripes && (allCompleted || budgetExhausted) && current.status() == ReplayPlanStatus.RUNNING) {
             ReplayPlanStatus terminal = (current.totalFailed() > 0
                             || current.totalIndeterminate() > 0
                             || current.totalBlockedHol() > 0)
@@ -460,6 +576,9 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
                 jfr.commit();
             }
         }
+        if (!swept.isEmpty()) {
+            notifyPlanProgressed();
+        }
         return swept;
     }
 
@@ -468,6 +587,25 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
             sweepExpiredLeases();
         } catch (Exception ex) {
             log.debug("Indeterminate lease sweep error: {}", ex.getMessage());
+        }
+    }
+
+    private void pollActivePlansSafely() {
+        try {
+            pollActivePlansOnce();
+        } catch (Exception ex) {
+            log.debug("Distributed plan poller error: {}", ex.getMessage());
+        }
+    }
+
+    private void notifyPlanProgressed() {
+        Runnable hook = onPlanProgressed;
+        if (hook != null) {
+            try {
+                hook.run();
+            } catch (Exception ignored) {
+                // Never fail replay execution on UI SSE notification error
+            }
         }
     }
 
@@ -496,7 +634,7 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
 
     /**
      * Fault-injection hook used exclusively by fault-injection integration tests to deterministically
-     * simulate broker failures or pod crashes between Kafka broker ACK and TX2 DB commit.
+     * simulate broker failures, timeouts, or pod crashes between Kafka broker ACK and TX2 DB commit.
      */
     public interface FaultInjectionHook {
         default void beforeKafkaSend(DltMessageDetail detail, long fencingToken) {}

@@ -17,15 +17,19 @@ public final class DltDeckHealthIndicator implements HealthIndicator {
 
     @Override
     public Health health() {
-        var overview = controlPlaneService.overview();
-        Health.Builder builder = overview.pausedBlastRadiusPlans() > 0
-                ? Health.status("DEGRADED")
-                : Health.up();
+        var overview = controlPlaneService.cachedOverview();
+        boolean degraded = overview.pausedBlastRadiusPlans() > 0 || overview.ingestionConsecutiveErrors() > 0;
+        Health.Builder builder = degraded ? Health.status("DEGRADED") : Health.up();
         return builder.withDetail("ingestionRunning", overview.ingestionRunning())
+                .withDetail("ingestionConsecutiveErrors", overview.ingestionConsecutiveErrors())
                 .withDetail("totalIngestionLag", overview.totalIngestionLag())
                 .withDetail("subscribedTopics", overview.subscribedTopics())
+                .withDetail("actionableMessages", overview.actionableMessages())
                 .withDetail("indeterminateCount", overview.indeterminateCount())
                 .withDetail("blockedHolCount", overview.blockedHolCount())
+                .withDetail("quarantinedCount", overview.quarantinedCount())
+                .withDetail("oldestUnprocessedAgeSeconds", overview.oldestUnprocessedAgeSeconds())
+                .withDetail("pausedPlans", overview.pausedPlans())
                 .withDetail("pausedBlastRadiusPlans", overview.pausedBlastRadiusPlans())
                 .build();
     }

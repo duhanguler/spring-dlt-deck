@@ -29,6 +29,8 @@ public final class ReplayHeaderSanitizer {
             "kafka_retry-",
             "springdeserializerexception",
             "dlt_",
+            "__connect.errors.",
+            "__streams.errors.",
             "x-dlt-deck-");
 
     private final Clock clock;

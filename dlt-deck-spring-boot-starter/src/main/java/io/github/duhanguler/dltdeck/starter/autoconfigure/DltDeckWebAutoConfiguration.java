@@ -7,9 +7,13 @@ import static org.springframework.web.servlet.function.RouterFunctions.nest;
 import static org.springframework.web.servlet.function.RouterFunctions.route;
 
 import io.github.duhanguler.dltdeck.starter.config.DltDeckProperties;
+import io.github.duhanguler.dltdeck.starter.kafka.DltBatchIngestionEngine;
+import io.github.duhanguler.dltdeck.starter.kafka.KeyStripedReplayExecutor;
 import io.github.duhanguler.dltdeck.starter.security.StrictCspNonceFilter;
 import io.github.duhanguler.dltdeck.starter.service.DltDeckControlPlaneService;
+import io.github.duhanguler.dltdeck.starter.web.DltDeckSseBroadcaster;
 import io.github.duhanguler.dltdeck.starter.web.DltDeckWebHandler;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -35,11 +39,39 @@ public class DltDeckWebAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
+    public DltDeckSseBroadcaster dltDeckSseBroadcaster(
+            DltDeckControlPlaneService service,
+            DltDeckProperties properties,
+            @Qualifier("dltDeckInternal") JsonMapper jsonMapper,
+            ObjectProvider<DltBatchIngestionEngine> ingestionEngineProvider,
+            ObjectProvider<KeyStripedReplayExecutor> replayExecutorProvider) {
+        DltDeckSseBroadcaster broadcaster = new DltDeckSseBroadcaster(service, properties, jsonMapper);
+        service.setOnStateChanged(broadcaster::notifyStateChanged);
+        DltBatchIngestionEngine ingestionEngine = ingestionEngineProvider.getIfAvailable();
+        if (ingestionEngine != null) {
+            ingestionEngine.setOnBatchIngested(() -> {
+                service.invalidateOverviewCache();
+                broadcaster.notifyStateChanged();
+            });
+        }
+        KeyStripedReplayExecutor replayExecutor = replayExecutorProvider.getIfAvailable();
+        if (replayExecutor != null) {
+            replayExecutor.setOnPlanProgressed(() -> {
+                service.invalidateOverviewCache();
+                broadcaster.notifyStateChanged();
+            });
+        }
+        return broadcaster;
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
     public DltDeckWebHandler dltDeckWebHandler(
             DltDeckControlPlaneService service,
             DltDeckProperties properties,
-            @Qualifier("dltDeckInternal") JsonMapper jsonMapper) {
-        return new DltDeckWebHandler(service, properties, jsonMapper);
+            @Qualifier("dltDeckInternal") JsonMapper jsonMapper,
+            DltDeckSseBroadcaster sseBroadcaster) {
+        return new DltDeckWebHandler(service, properties, jsonMapper, sseBroadcaster);
     }
 
     @Bean(name = "dltDeckRouterFunction")
@@ -66,6 +98,9 @@ public class DltDeckWebAutoConfiguration {
                         .andRoute(GET("/api/plans/{id}"), handler::getPlan)
                         .andRoute(POST("/api/plans/{id}/approve"), handler::approvePlan)
                         .andRoute(POST("/api/plans/{id}/reject"), handler::rejectPlan)
+                        .andRoute(POST("/api/plans/{id}/pause"), handler::pausePlan)
+                        .andRoute(POST("/api/plans/{id}/resume"), handler::resumePlan)
+                        .andRoute(POST("/api/plans/{id}/cancel"), handler::cancelPlan)
                         .andRoute(GET("/api/audit"), handler::listAudit)
                         .andRoute(GET("/api/audit/verify"), handler::verifyAudit));
     }

@@ -33,7 +33,8 @@ public final class DltDeckSchemaMigrator {
     private static final String ADVISORY_LOCK_KEY = "dlt_deck_schema_migration";
 
     private static final List<MigrationSpec> MIGRATIONS = List.of(
-            new MigrationSpec("V001", "initial_schema", "V001__initial_schema.sql"));
+            new MigrationSpec("V001", "initial_schema", "V001__initial_schema.sql"),
+            new MigrationSpec("V002", "v020_operational_state", "V002__v020_operational_state.sql"));
 
     private final DataSource dataSource;
     private final DltDeckDatabaseDialect dialect;

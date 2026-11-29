@@ -132,6 +132,36 @@ public final class SafeSpringHeaderExtractor {
                     correlatedPlanId = parseUuidOrNull(strVal);
                 } else if ("x-dlt-deck-origin-coords".equals(lower)) {
                     originCoords = strVal;
+                } else if (("__connect.errors.topic".equals(lower) || "__streams.errors.topic".equals(lower))
+                        && originalTopic == null) {
+                    originalTopic = strVal;
+                } else if (("__connect.errors.partition".equals(lower) || "__streams.errors.partition".equals(lower))
+                        && originalPartition == null) {
+                    originalPartition = decodeIntHeader(val);
+                } else if (("__connect.errors.offset".equals(lower) || "__streams.errors.offset".equals(lower))
+                        && originalOffset == null) {
+                    originalOffset = decodeLongHeader(val);
+                } else if (("__connect.errors.connector.name".equals(lower)
+                                || "__streams.errors.application.id".equals(lower)
+                                || "__streams.errors.task.id".equals(lower))
+                        && originalConsumerGroup == null) {
+                    originalConsumerGroup = strVal;
+                } else if (("__connect.errors.exception.class.name".equals(lower)
+                                || "__streams.errors.exception.class.name".equals(lower)
+                                || "__streams.errors.exception".equals(lower))
+                        && exceptionFqcn == null) {
+                    exceptionFqcn = strVal;
+                } else if (("__connect.errors.exception.message".equals(lower)
+                                || "__streams.errors.exception.message".equals(lower)
+                                || "__streams.errors.message".equals(lower))
+                        && exceptionMessage == null) {
+                    exceptionMessage = strVal;
+                } else if (("__connect.errors.exception.stacktrace".equals(lower)
+                                || "__streams.errors.exception.stacktrace".equals(lower)
+                                || "__streams.errors.stacktrace".equals(lower))
+                        && exceptionStacktrace == null) {
+                    exceptionStacktrace = strVal;
+                    headersMap.put(key, "[stacktrace:" + exceptionStacktrace.length() + " chars]");
                 }
             }
         }

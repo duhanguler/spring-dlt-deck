@@ -3,6 +3,26 @@
 All notable changes to **`spring-dlt-deck`** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-29
+
+### Fixed (Distributed Systems & Production Reliability)
+- **Atomic Multi-Pod `max_records` Budget (B1):** Replaced in-memory `totalClaimed` check with atomic SQL budget reservation (`claimForReplayWithBudget`) inside short TX1; froze `stripe_count` per replay plan (`V002`) so rolling config changes never scramble stripe assignments.
+- **Distributed Plan Failover & Multi-Pod Stripe Sharing (B2):** Added virtual-thread Plan Coordinator Poller in `KeyStripedReplayExecutor` so any healthy pod automatically shares stripes of `RUNNING`/`APPROVED` plans and recovers orphaned stripes after pod crashes.
+- **Ambiguous Kafka Send Timeouts -> Fail-Closed `INDETERMINATE` (B3):** Added `KafkaPublishErrorClassifier` and bounded `publish-timeout` (`10s` default); ambiguous broker/network/timeout errors and TX2 failures now transition strictly to `INDETERMINATE` (never silently re-replayed) while persisting `last_error_reason`.
+- **Self-Healing Ingestion & Exact Post-Insert Re-DLT Correlation (B4):** Wrapped ingestion loop in exponential backoff (`1s` -> `30s`) with `consecutiveErrors`/`lastErrorAt` telemetry; correlated re-DLTs strictly for newly inserted row IDs (`ingestBatchReturningInsertedIds`) and cleanly unsubscribed when matched topics become empty.
+- **SQL-Level Per-Key HoL Barrier & Atomic Lease Sweep (B5/B6):** Added `NOT EXISTS` HoL guard in `findEligibleForStripe` (including `FAILED_PUBLISH` alongside `INDETERMINATE` and `CLAIMED`) and single-statement PostgreSQL `UPDATE ... FOR UPDATE SKIP LOCKED RETURNING *` lease sweeping.
+- **Accurate Single-Query Overview & Prometheus Scrape Cache (B7):** Replaced capped (`200`) overview scans with single-query `aggregateStats()` + `countByStatus()`, lock-free `cachedOverview()` (`2s` TTL), `DisposableBean` shutdown for `asyncPlanRunner`, and persistent bounded `DltDeckSseBroadcaster`.
+
+### Added
+- **Schema Migration `V002__v020_operational_state.sql` (PostgreSQL & H2):** Strictly additive upgrade preserving bit-exact `V001` checksum and `v0.1.0` `planSpecHash` compatibility.
+- **Cluster-Wide Coordination SPIs:** `BlastRadiusCoordinator` (Redis Lua `blast_radius.lua` -> JDBC -> In-Memory) and `IdempotencyKeyStore` (Redis `SET NX EX` -> JDBC -> In-Memory) wired automatically into `DltDeckIdempotentReplayFilter` and replay/ingestion pipelines.
+- **Production Kafka & Ecosystem Interop:** Automatic `spring.kafka.*` (`SASL_SSL`, SCRAM, mTLS, MSK IAM, Confluent Cloud) inheritance + `dlt.deck.kafka.*` overrides via `DltDeckKafkaPropertiesResolver`; Kafka Connect (`__connect.errors.*`) and Kafka Streams 4.2+ (`__streams.errors.*`) header extraction and replay header sanitization.
+- **Plan Lifecycle & Targeted Replay:** `POST /api/plans/{id}/pause`, `/resume` (strict `APPROVER` + justification + TOCTOU hash + circuit reset for `PAUSED_BLAST_RADIUS`), and `/cancel`; single-message (`targetMessageId`) and same-key-chain (`messageKeyFilter`/`keyFingerprintFilter`) replay plans; indexed `GET /api/messages` search (`messageKey`, `failureCategory`, `originalConsumerGroup`, offset range, ingestion time range).
+- **Safe Advisory-Locked Retention Purge:** `DltRetentionPurgeScheduler` backed by PostgreSQL `pg_try_advisory_lock` purging strictly terminal statuses (`PUBLISHED`, `DISCARDED`, `QUARANTINED`), expired idempotency keys, and old blast-radius events.
+- **SLO Observability & UI Enhancements:** New Micrometer gauges (`dlt.deck.messages.actionable`, `quarantined`, `blocked_hol`, `oldest_unprocessed_age_seconds`, `dlt.deck.ingestion.consecutive_errors`), Oldest Unprocessed Age KPI, indexed search toolbar, `lastErrorReason` banner, consumer-group fan-out hint, 1-click single/key-chain replay draft buttons, and live Pause/Resume/Cancel controls.
+- **Zero-Bloat Opt-In Streamable HTTP MCP (`dlt-deck-mcp`):** Removed unused MCP SDK dependency; added `POST ${basePath}/mcp` Streamable HTTP JSON-RPC 2.0 auto-configuration (`initialize`, `notifications/initialized`, `ping`, `tools/list` with annotations, `tools/call`), `Origin` DNS-rebinding guard, constant-time Bearer token / `ROLE_DLT_MCP` `SecurityFilterChain`, and expanded ArchUnit rules blocking `pause`/`resume`/`cancel` and `WebMvcConfigurer`.
+- **Lean Standalone Production Container (`dlt-deck-standalone`), Multi-Arch GHCR & Maven Central Release Pipeline:** New zero-JPA/Flyway standalone module with fail-closed `fail-on-default-secrets=true`, Java 25 AOT Cache Dockerfile, Helm `existingSecret` + `/tmp` `emptyDir`, `central-publishing-maven-plugin:0.12.0` (`-Pcentral-publish`), and ADRs 006–007.
+
 ## [0.1.0] - 2026-11-24
 
 ### Added

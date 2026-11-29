@@ -20,11 +20,12 @@ public final class DltDeckActuatorEndpoint {
 
     @ReadOperation
     public Map<String, Object> summary() {
-        var overview = controlPlaneService.overview();
+        var overview = controlPlaneService.cachedOverview();
         var audit = controlPlaneService.verifyAuditChain();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("podId", overview.podId());
         out.put("ingestionRunning", overview.ingestionRunning());
+        out.put("ingestionConsecutiveErrors", overview.ingestionConsecutiveErrors());
         out.put("totalIngestionLag", overview.totalIngestionLag());
         out.put("ingestionLagByTopic", overview.ingestionLagByTopic());
         out.put("subscribedTopics", overview.subscribedTopics());
@@ -33,7 +34,10 @@ public final class DltDeckActuatorEndpoint {
         out.put("actionableMessages", overview.actionableMessages());
         out.put("indeterminateCount", overview.indeterminateCount());
         out.put("blockedHolCount", overview.blockedHolCount());
+        out.put("quarantinedCount", overview.quarantinedCount());
+        out.put("oldestUnprocessedAgeSeconds", overview.oldestUnprocessedAgeSeconds());
         out.put("pendingApprovalPlans", overview.pendingApprovalPlans());
+        out.put("pausedPlans", overview.pausedPlans());
         out.put("pausedBlastRadiusPlans", overview.pausedBlastRadiusPlans());
         out.put("auditChainIntact", audit.valid());
         out.put("auditEntriesVerified", audit.totalChecked());

@@ -6,6 +6,8 @@ import io.github.duhanguler.dltdeck.core.model.DltMessageSummary;
 import io.github.duhanguler.dltdeck.core.model.DryRunOutcome;
 import io.github.duhanguler.dltdeck.core.model.FingerprintCluster;
 import io.github.duhanguler.dltdeck.core.model.KeysetPage;
+import io.github.duhanguler.dltdeck.core.model.MessageAggregateStats;
+import io.github.duhanguler.dltdeck.core.model.MessageSearchCriteria;
 import io.github.duhanguler.dltdeck.core.model.ReplayPlan;
 import io.github.duhanguler.dltdeck.starter.service.DltDeckControlPlaneService;
 import io.github.duhanguler.dltdeck.starter.web.DltDeckWebHandler;
@@ -30,6 +32,8 @@ public final class DltDeckRuntimeHints implements RuntimeHintsRegistrar {
             DltMessageSummary.class,
             FingerprintCluster.class,
             KeysetPage.class,
+            MessageAggregateStats.class,
+            MessageSearchCriteria.class,
             ReplayPlan.class,
             DryRunOutcome.class,
             AuditEntry.class,
@@ -42,7 +46,8 @@ public final class DltDeckRuntimeHints implements RuntimeHintsRegistrar {
             DltDeckWebHandler.ReasonBody.class,
             DltDeckWebHandler.ResolveBody.class,
             DltDeckWebHandler.DraftPlanBody.class,
-            DltDeckWebHandler.ApprovePlanBody.class
+            DltDeckWebHandler.ApprovePlanBody.class,
+            DltDeckWebHandler.ResumePlanBody.class
         };
         for (Class<?> type : jsonTypes) {
             hints.reflection().registerType(type, MemberCategory.INVOKE_PUBLIC_CONSTRUCTORS, MemberCategory.INVOKE_PUBLIC_METHODS);

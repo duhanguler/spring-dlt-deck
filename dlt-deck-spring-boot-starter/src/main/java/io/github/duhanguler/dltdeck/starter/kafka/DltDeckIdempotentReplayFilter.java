@@ -15,13 +15,13 @@ import org.jspecify.annotations.Nullable;
  */
 public final class DltDeckIdempotentReplayFilter {
 
-    private final IdempotencyKeyStore keyStore;
+    private final io.github.duhanguler.dltdeck.core.spi.IdempotencyKeyStore keyStore;
 
     public DltDeckIdempotentReplayFilter() {
         this(new BoundedInMemoryKeyStore(10_000));
     }
 
-    public DltDeckIdempotentReplayFilter(IdempotencyKeyStore keyStore) {
+    public DltDeckIdempotentReplayFilter(io.github.duhanguler.dltdeck.core.spi.IdempotencyKeyStore keyStore) {
         this.keyStore = keyStore;
     }
 
@@ -45,10 +45,11 @@ public final class DltDeckIdempotentReplayFilter {
         return keyStore.markIfAbsent(key);
     }
 
+    /**
+     * Source-compatible alias extending {@link io.github.duhanguler.dltdeck.core.spi.IdempotencyKeyStore}.
+     */
     @FunctionalInterface
-    public interface IdempotencyKeyStore {
-        boolean markIfAbsent(String idempotencyKey);
-    }
+    public interface IdempotencyKeyStore extends io.github.duhanguler.dltdeck.core.spi.IdempotencyKeyStore {}
 
     public static final class BoundedInMemoryKeyStore implements IdempotencyKeyStore {
         private final Map<String, Boolean> lru;

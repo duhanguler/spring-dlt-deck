@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Java-25%20LTS-18181b?style=flat-square&logo=openjdk&logoColor=white" alt="Java 25 LTS" />
   <img src="https://img.shields.io/badge/Spring%20Boot-4.2.0-18181b?style=flat-square&logo=springboot&logoColor=white" alt="Spring Boot 4.2.0" />
   <img src="https://img.shields.io/badge/Apache%20Kafka-4.4.0%20KRaft-18181b?style=flat-square&logo=apachekafka&logoColor=white" alt="Apache Kafka 4.4.0" />
-  <img src="https://img.shields.io/badge/Core%20Coverage-97.6%25%20Line%20%7C%2093.8%25%20Branch-18181b?style=flat-square" alt="Coverage" />
+  <img src="https://img.shields.io/badge/Core%20Coverage-96.6%25%20Line%20%7C%2094.2%25%20Branch-18181b?style=flat-square" alt="Coverage" />
   <img src="https://img.shields.io/badge/CSP-Strict%20Nonce%20%280%20unsafe--inline%29-18181b?style=flat-square" alt="Strict Nonce CSP" />
   <img src="https://img.shields.io/badge/NullAway%20%2B%20ArchUnit-Verified-18181b?style=flat-square" alt="NullAway + ArchUnit" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-18181b?style=flat-square" alt="Apache 2.0 License" /></a>
@@ -132,7 +132,33 @@ docker compose up -d --build
 
 ---
 
-### Option B: Drop-In Spring Boot 4.2 Starter (Zero Host Interference)
+### Option B: Standalone Production Container (Polyglot / Spring Boot 3.x / Java 17-21 Teams)
+
+Run the lean, fail-closed `dlt-deck-standalone` container (Java 25 AOT Cache + Compact Object Headers, zero JPA/Hibernate/Flyway overhead) against any Kafka cluster (including `SASL_SSL`, SCRAM, mTLS, MSK IAM, and Confluent Cloud) — including Kafka Connect and Kafka Streams DLQs:
+
+```bash
+docker run --rm -p 8080:8080 \
+  -e SPRING_DATASOURCE_URL="jdbc:postgresql://postgres:5432/dltdeck" \
+  -e SPRING_DATASOURCE_USERNAME="dltdeck" \
+  -e SPRING_DATASOURCE_PASSWORD="<db-password>" \
+  -e SPRING_KAFKA_BOOTSTRAP_SERVERS="kafka:9092" \
+  -e DLT_DECK_STORAGE_CURSOR_HMAC_SECRET="$(openssl rand -hex 32)" \
+  -e DLT_DECK_STANDALONE_USERS_OPERATOR_PASSWORD="<operator-pass>" \
+  -e DLT_DECK_STANDALONE_USERS_APPROVER_PASSWORD="<approver-pass>" \
+  ghcr.io/duhanguler/spring-dlt-deck:0.2.0
+```
+
+Or deploy on Kubernetes with Helm (`existingSecret` + non-root `readOnlyRootFilesystem: true`):
+
+```bash
+helm upgrade --install dlt-deck deploy/helm/spring-dlt-deck \
+  --set existingSecret=dlt-deck-secrets \
+  --set image.tag=0.2.0
+```
+
+---
+
+### Option C: Drop-In Spring Boot 4.2 Starter (Zero Host Interference)
 
 Add the starter to your Spring Boot 4.2 application:
 
@@ -140,7 +166,7 @@ Add the starter to your Spring Boot 4.2 application:
 <dependency>
     <groupId>io.github.duhanguler</groupId>
     <artifactId>dlt-deck-spring-boot-starter</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -151,23 +177,30 @@ dlt:
   deck:
     enabled: true
     base-path: /dlt-deck
+    kafka:
+      inherit-spring-kafka-properties: true   # Automatically inherits spring.kafka.security/ssl/properties (SASL_SSL/mTLS/MSK IAM)
     ingestion:
       topic-patterns:
         - ".*\\.dlt$"
       max-replay-hops: 3
     replay:
       stripe-count: 8
+      plan-poll-interval: 2s                  # Distributed multi-pod failover & stripe sharing
+      publish-timeout: 10s                    # Ambiguous timeouts fail-closed to INDETERMINATE
       require-four-eyes-approval: true
       validate-target-topic-exists: true
     storage:
-      auto-migrate: true          # Isolated dlt_deck_schema_history via pg_advisory_lock
+      auto-migrate: true                      # Isolated dlt_deck_schema_history via pg_advisory_lock (V001 -> V002)
       gzip-compression: true
+      retention-purge-enabled: true           # Advisory-locked terminal-only purge (never deletes CLAIMED/INDETERMINATE)
       cursor-hmac-secret: "${DLT_DECK_CURSOR_SECRET}"
     redis:
-      enabled: false              # Set true with dlt-deck-storage-redis for cluster-wide Lua rate limits
+      enabled: false                          # Set true with dlt-deck-storage-redis for Redis Lua rate limit, blast-radius & idempotency
+    mcp:
+      enabled: false                          # Opt-in fail-closed Streamable HTTP MCP at POST /dlt-deck/mcp (with dlt-deck-mcp)
 ```
 
-Optional consumer-side deduplication for end-to-end effective exactly-once across `INDETERMINATE` manual recoveries:
+Optional consumer-side deduplication for end-to-end effective exactly-once across `INDETERMINATE` manual recoveries (automatically backed by Redis `SET NX EX` -> JDBC `dlt_deck_idempotency_keys` -> Bounded In-Memory):
 
 ```java
 @KafkaListener(topics = "payments.events")
@@ -204,15 +237,16 @@ public class PaymentDryRunHandler implements DltDryRunHandler {
 | Module | Purpose | Isolation / Key Tech |
 | :--- | :--- | :--- |
 | [`dlt-deck-bom`](dlt-deck-bom) | Bill of Materials | Clean downstream version alignment |
-| [`dlt-deck-core`](dlt-deck-core) | Pure Java 25 domain engine | **Zero** Spring/Servlet/JDBC/JPA/Kafka imports; `ScopedValue` (JEP 506), `Stream.gather` (JEP 485), JEP 513, JFR Events, `97.6%` line / `93.8%` branch coverage |
-| [`dlt-deck-storage-jdbc`](dlt-deck-storage-jdbc) | 3-table hot/cold/dedup persistence | Spring `JdbcClient` + `batchUpdate()`, advisory-locked `DltDeckSchemaMigrator`, GZIP + `PayloadBlobStore` SPI, `FOR UPDATE SKIP LOCKED` stripe leasing, PostgreSQL 17 & H2 |
-| [`dlt-deck-storage-redis`](dlt-deck-storage-redis) | Optional global rate limiter | Atomic Lua token-bucket script for multi-pod clusters |
-| [`dlt-deck-spring-boot-starter`](dlt-deck-spring-boot-starter) | Drop-in Spring Boot 4.2 starter | Isolated WebMvc.fn router, private Jackson 3, `@Qualifier("dltDeckInternal")` Kafka 4.4 KIP-848 engine, JEP 290 `ObjectInputFilter`, CSRF/Nonce CSP, zero-Node UI, Actuator, AOT `RuntimeHints` |
-| [`dlt-deck-mcp`](dlt-deck-mcp) | Optional fail-closed HITL MCP server | Read-only triage, Tier-1 dry-run & `PENDING_APPROVAL` drafting only — compile & ArchUnit-blocked approval/unmasking |
+| [`dlt-deck-core`](dlt-deck-core) | Pure Java 25 domain engine | **Zero** Spring/Servlet/JDBC/JPA/Kafka imports; `ScopedValue` (JEP 506), `Stream.gather` (JEP 485), JEP 513, JFR Events, `BlastRadiusCoordinator` & `IdempotencyKeyStore` SPIs |
+| [`dlt-deck-storage-jdbc`](dlt-deck-storage-jdbc) | 3-table hot/cold/dedup persistence | Spring `JdbcClient` + `batchUpdate()`, advisory-locked `DltDeckSchemaMigrator` (`V001`/`V002`), atomic `claimForReplayWithBudget`, SQL HoL guard, atomic PG `RETURNING` lease sweep, JDBC Blast-Radius/Idempotency/RetentionLock |
+| [`dlt-deck-storage-redis`](dlt-deck-storage-redis) | Optional cluster-wide Redis coordination | Atomic Lua token-bucket rate limiter, Lua sliding-window `RedisLuaBlastRadiusCoordinator`, `SET NX EX` `RedisIdempotencyKeyStore` |
+| [`dlt-deck-spring-boot-starter`](dlt-deck-spring-boot-starter) | Drop-in Spring Boot 4.2 starter | Isolated WebMvc.fn router, private Jackson 3, `@Qualifier("dltDeckInternal")` Kafka 4.4 KIP-848 self-healing engine + SASL/mTLS passthrough + Connect/Streams headers, distributed plan poller, pause/resume/cancel, persistent bounded SSE, SLO Prometheus gauges, zero-Node UI, AOT `RuntimeHints` |
+| [`dlt-deck-mcp`](dlt-deck-mcp) | Optional fail-closed Streamable HTTP MCP server | Zero external SDK bloat; opt-in `POST ${basePath}/mcp`, Origin DNS-rebinding guard, Bearer/RBAC `SecurityFilterChain`, read-only triage + Tier-1 dry-run + `PENDING_APPROVAL` drafting only — ArchUnit-blocked approval/lifecycle/unmasking |
+| [`dlt-deck-standalone`](dlt-deck-standalone) | Lean standalone production container | Zero JPA/Hibernate/Flyway/chaos; fail-closed env-driven credentials + `fail-on-default-secrets=true`, Java 25 AOT Cache + Compact Object Headers multi-arch GHCR image |
 | [`dlt-deck-test-support`](dlt-deck-test-support) | JUnit 6 + AssertJ CI guardrails | `assertNoPoisonPills`, `assertKeyOrderPreserved`, `assertAuditChainIntact`, `assertNoIndeterminateOrDuplicates` |
 | [`dlt-deck-benchmarks`](dlt-deck-benchmarks) | JMH 1.37 microbenchmarks | Standard vs. Java 25 `-XX:+UseCompactObjectHeaders` (JEP 519) |
 | [`dlt-deck-demo`](dlt-deck-demo) | E-Commerce/Payments showcase | Spring Framework 7 Native API Versioning, Hibernate 7 + Flyway side-by-side, 5-scenario Chaos Sim, Java 25 AOT Cache Dockerfile + Compose |
-| [`deploy/helm`](deploy/helm/spring-dlt-deck) | Production Kubernetes Helm chart | HPA, PDB, NetworkPolicy, non-root readOnlyRootFilesystem, ServiceMonitor |
+| [`deploy/helm`](deploy/helm/spring-dlt-deck) | Production Kubernetes Helm chart | HPA, PDB, NetworkPolicy, `existingSecret`, non-root `readOnlyRootFilesystem` + `/tmp` `emptyDir`, ServiceMonitor |
 
 ---
 
@@ -246,6 +280,8 @@ Measured directly on **OpenJDK 25.0.5.1 (Ubuntu 24.04 x86_64)** with **JMH 1.37*
 - [ADR-003: 3-Table Hot/Cold/Deduplicated PostgreSQL Schema & Batch Merkle Audit](docs/adr/ADR-003-hot-cold-schema-and-batch-merkle-audit.md)
 - [ADR-004: Strict Spring Boot 4.2 Starter Isolation Boundary](docs/adr/ADR-004-strict-spring-boot-starter-isolation.md)
 - [ADR-005: Fail-Closed HITL MCP Governance & JEP 290/415 `ObjectInputFilter` Hardening](docs/adr/ADR-005-fail-closed-mcp-and-jep290-hardening.md)
+- [ADR-006: Distributed Plan Polling, Atomic SQL Budget Reservation & Ambiguous-Send `INDETERMINATE`](docs/adr/ADR-006-distributed-plan-polling-atomic-budget-and-ambiguous-send.md)
+- [ADR-007: Cluster-Wide Blast-Radius & Idempotency Coordination, Safe Retention Purge & Fail-Closed Streamable HTTP MCP](docs/adr/ADR-007-cluster-blast-radius-and-streamable-http-mcp.md)
 
 ---
 

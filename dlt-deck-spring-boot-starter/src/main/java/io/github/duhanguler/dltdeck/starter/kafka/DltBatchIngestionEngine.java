@@ -6,8 +6,8 @@ import io.github.duhanguler.dltdeck.core.jfr.DltIngestionBatchEvent;
 import io.github.duhanguler.dltdeck.core.model.FailureCategory;
 import io.github.duhanguler.dltdeck.core.model.IngestedDltMessage;
 import io.github.duhanguler.dltdeck.core.model.MessageStatus;
-import io.github.duhanguler.dltdeck.core.policy.BlastRadiusGuard;
 import io.github.duhanguler.dltdeck.core.policy.TargetTopicGuard;
+import io.github.duhanguler.dltdeck.core.spi.BlastRadiusCoordinator;
 import io.github.duhanguler.dltdeck.core.spi.DltMessageRepository;
 import io.github.duhanguler.dltdeck.core.spi.ReplayPlanRepository;
 import io.github.duhanguler.dltdeck.core.spi.StripeLeaseStore;
@@ -30,7 +30,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.stream.Gatherers;
 import org.apache.kafka.clients.admin.AdminClient;
@@ -41,6 +43,8 @@ import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.UnknownServerException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.jspecify.annotations.Nullable;
@@ -49,13 +53,16 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 
 /**
- * Isolated Kafka 4.4 KIP-848 batch DLT ingestion engine implementing {@link SmartLifecycle} for clean drain & commit.
+ * Isolated, self-healing Kafka 4.4 KIP-848 batch DLT ingestion engine implementing {@link SmartLifecycle}
+ * for clean drain &amp; commit.
  *
  * <p>Guarantees:
  * <ul>
  *   <li>Uses {@code ByteArrayDeserializer} and {@code enable.auto.commit=false}.</li>
  *   <li>Groups records via Java 25 {@link Gatherers#windowFixed(int)} (JEP 485) and persists via JDBC batching.</li>
  *   <li>Commits Kafka offsets strictly AFTER database transaction commit.</li>
+ *   <li>Correlates re-DLT records ONLY for newly inserted rows (preventing duplicate offset double-counting).</li>
+ *   <li>Recovers automatically with exponential backoff from transient DB or broker disruptions.</li>
  *   <li>Pauses/resumes partitions on DB write-latency backpressure.</li>
  *   <li>Computes live {@code ingestionLag} ({@code endOffsets - currentPosition}) per topic and globally.</li>
  * </ul>
@@ -64,6 +71,8 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(DltBatchIngestionEngine.class);
     private static final HexFormat LOWER_HEX = HexFormat.of();
+    private static final long INITIAL_BACKOFF_MS = 1_000L;
+    private static final long MAX_BACKOFF_MS = 30_000L;
 
     private final Map<String, Object> baseConsumerProps;
     private final AdminClient adminClient;
@@ -74,16 +83,19 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
     private final DltMessageRepository messageRepository;
     private final ReplayPlanRepository planRepository;
     private final StripeLeaseStore stripeLeaseStore;
-    private final BlastRadiusGuard blastRadiusGuard;
+    private final BlastRadiusCoordinator blastRadiusCoordinator;
     private final Clock clock;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong totalLag = new AtomicLong(0L);
     private final AtomicLong totalIngestedCount = new AtomicLong(0L);
+    private final AtomicInteger consecutiveErrors = new AtomicInteger(0);
+    private final AtomicReference<@Nullable Instant> lastErrorAt = new AtomicReference<>();
     private final Map<String, Long> topicLag = new ConcurrentHashMap<>();
     private final Set<String> subscribedTopics = ConcurrentHashMap.newKeySet();
 
     private volatile @Nullable Consumer<byte[], byte[]> activeConsumer;
+    private volatile @Nullable Runnable onBatchIngested;
     private volatile CountDownLatch shutdownLatch = new CountDownLatch(0);
 
     public DltBatchIngestionEngine(
@@ -96,7 +108,7 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
             DltMessageRepository messageRepository,
             ReplayPlanRepository planRepository,
             StripeLeaseStore stripeLeaseStore,
-            BlastRadiusGuard blastRadiusGuard,
+            BlastRadiusCoordinator blastRadiusCoordinator,
             Clock clock) {
         this.baseConsumerProps = Map.copyOf(baseConsumerProps);
         this.adminClient = adminClient;
@@ -107,8 +119,12 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         this.messageRepository = messageRepository;
         this.planRepository = planRepository;
         this.stripeLeaseStore = stripeLeaseStore;
-        this.blastRadiusGuard = blastRadiusGuard;
+        this.blastRadiusCoordinator = blastRadiusCoordinator;
         this.clock = clock;
+    }
+
+    public void setOnBatchIngested(@Nullable Runnable onBatchIngested) {
+        this.onBatchIngested = onBatchIngested;
     }
 
     @Override
@@ -169,77 +185,136 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         return totalIngestedCount.get();
     }
 
+    public int consecutiveErrors() {
+        return consecutiveErrors.get();
+    }
+
+    public @Nullable Instant lastErrorAt() {
+        return lastErrorAt.get();
+    }
+
     private void runLoop() {
-        Consumer<byte[], byte[]> consumer = null;
+        long backoffMs = INITIAL_BACKOFF_MS;
+        boolean forceClassicProtocol = false;
         try {
-            consumer = createConsumerWithFallback();
-            activeConsumer = consumer;
-
-            Instant nextDiscoveryAt = Instant.EPOCH;
-            Instant pausedUntil = Instant.EPOCH;
-            boolean paused = false;
-
             while (running.get()) {
-                Instant now = Instant.now(clock);
-                if (!now.isBefore(nextDiscoveryAt)) {
-                    refreshSubscriptions(consumer);
-                    nextDiscoveryAt = now.plus(properties.getIngestion().getDiscoveryInterval());
-                }
-
-                if (subscribedTopics.isEmpty()) {
-                    sleepQuietly(250);
-                    continue;
-                }
-
-                if (paused && !now.isBefore(pausedUntil)) {
-                    Set<TopicPartition> assignment = consumer.assignment();
-                    if (!assignment.isEmpty()) {
-                        consumer.resume(assignment);
-                        log.info("Resumed spring-dlt-deck ingestion after DB backpressure window");
-                    }
-                    paused = false;
-                }
-
-                ConsumerRecords<byte[], byte[]> records = consumer.poll(properties.getIngestion().getPollTimeout());
-                if (!records.isEmpty()) {
-                    long startNs = System.nanoTime();
-                    processPolledRecords(consumer, records);
-                    Duration dbLatency = Duration.ofNanos(System.nanoTime() - startNs);
-                    if (dbLatency.compareTo(properties.getIngestion().getDbBackpressureThreshold()) > 0
-                            && !consumer.assignment().isEmpty()) {
-                        consumer.pause(consumer.assignment());
-                        paused = true;
-                        pausedUntil = Instant.now(clock).plus(properties.getIngestion().getBackpressurePauseDuration());
-                        log.warn(
-                                "DB batch write took {} ms (> threshold); pausing partitions for {}",
-                                dbLatency.toMillis(),
-                                properties.getIngestion().getBackpressurePauseDuration());
-                    }
-                }
-                refreshLagMetrics(consumer);
-            }
-        } catch (WakeupException expectedOnShutdown) {
-            if (running.get()) {
-                log.warn("Unexpected WakeupException in ingestion loop", expectedOnShutdown);
-            }
-        } catch (Exception ex) {
-            log.error("Fatal error in spring-dlt-deck ingestion loop", ex);
-        } finally {
-            if (consumer != null) {
+                Consumer<byte[], byte[]> consumer = null;
                 try {
-                    consumer.close(Duration.ofSeconds(5));
+                    consumer = createConsumerWithFallback(forceClassicProtocol);
+                    activeConsumer = consumer;
+                    subscribedTopics.clear();
+
+                    Instant nextDiscoveryAt = Instant.EPOCH;
+                    Instant pausedUntil = Instant.EPOCH;
+                    boolean paused = false;
+
+                    while (running.get()) {
+                        Instant now = Instant.now(clock);
+                        if (!now.isBefore(nextDiscoveryAt)) {
+                            refreshSubscriptions(consumer);
+                            nextDiscoveryAt = now.plus(properties.getIngestion().getDiscoveryInterval());
+                        }
+
+                        if (subscribedTopics.isEmpty()) {
+                            sleepQuietly(250);
+                            continue;
+                        }
+
+                        if (paused && !now.isBefore(pausedUntil)) {
+                            Set<TopicPartition> assignment = consumer.assignment();
+                            if (!assignment.isEmpty()) {
+                                consumer.resume(assignment);
+                                log.info("Resumed spring-dlt-deck ingestion after DB backpressure window");
+                            }
+                            paused = false;
+                        }
+
+                        ConsumerRecords<byte[], byte[]> records =
+                                consumer.poll(properties.getIngestion().getPollTimeout());
+                        if (!records.isEmpty()) {
+                            long startNs = System.nanoTime();
+                            int newlyInserted = processPolledRecords(consumer, records);
+                            Duration dbLatency = Duration.ofNanos(System.nanoTime() - startNs);
+                            if (dbLatency.compareTo(properties.getIngestion().getDbBackpressureThreshold()) > 0
+                                    && !consumer.assignment().isEmpty()) {
+                                consumer.pause(consumer.assignment());
+                                paused = true;
+                                pausedUntil = Instant.now(clock)
+                                        .plus(properties.getIngestion().getBackpressurePauseDuration());
+                                log.warn(
+                                        "DB batch write took {} ms (> threshold); pausing partitions for {}",
+                                        dbLatency.toMillis(),
+                                        properties.getIngestion().getBackpressurePauseDuration());
+                            }
+                            if (newlyInserted > 0) {
+                                notifyBatchIngested();
+                            }
+                        }
+                        refreshLagMetrics(consumer);
+                        consecutiveErrors.set(0);
+                        backoffMs = INITIAL_BACKOFF_MS;
+                    }
+                } catch (WakeupException expectedOnShutdown) {
+                    if (!running.get()) {
+                        break;
+                    }
+                    log.warn("Unexpected WakeupException in ingestion loop; recycling consumer", expectedOnShutdown);
                 } catch (Exception ex) {
-                    log.warn("Error closing spring-dlt-deck Kafka consumer", ex);
+                    if (!running.get()) {
+                        break;
+                    }
+                    if (!forceClassicProtocol && isKip848ProtocolRejection(ex)) {
+                        forceClassicProtocol = true;
+                        log.warn(
+                                "Broker rejected KIP-848 consumer group protocol ({}); falling back to classic group.protocol on retry",
+                                ex.getClass().getSimpleName());
+                    }
+                    int errCount = consecutiveErrors.incrementAndGet();
+                    lastErrorAt.set(Instant.now(clock));
+                    log.error(
+                            "Transient error in spring-dlt-deck ingestion loop (consecutiveErrors={}); retrying in {} ms",
+                            errCount,
+                            backoffMs,
+                            ex);
+                    sleepInterruptible(backoffMs);
+                    backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2L);
+                } finally {
+                    closeConsumerQuietly(consumer);
+                    activeConsumer = null;
                 }
             }
-            activeConsumer = null;
+        } finally {
             running.set(false);
             shutdownLatch.countDown();
             log.info("Stopped spring-dlt-deck ingestion engine cleanly");
         }
     }
 
-    private Consumer<byte[], byte[]> createConsumerWithFallback() {
+    private boolean isKip848ProtocolRejection(Throwable ex) {
+        String configured = properties.getIngestion().getGroupProtocol();
+        if ("classic".equalsIgnoreCase(configured)) {
+            return false;
+        }
+        Throwable cur = ex;
+        for (int depth = 0; cur != null && depth < 10; depth++, cur = cur.getCause()) {
+            if (cur instanceof UnsupportedVersionException || cur instanceof UnknownServerException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void closeConsumerQuietly(@Nullable Consumer<byte[], byte[]> consumer) {
+        if (consumer != null) {
+            try {
+                consumer.close(Duration.ofSeconds(5));
+            } catch (Exception ex) {
+                log.warn("Error closing spring-dlt-deck Kafka consumer", ex);
+            }
+        }
+    }
+
+    private Consumer<byte[], byte[]> createConsumerWithFallback(boolean forceClassicProtocol) {
         Map<String, Object> props = new LinkedHashMap<>(baseConsumerProps);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, properties.getIngestion().getGroupId());
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
@@ -248,7 +323,8 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, properties.getIngestion().getMaxPollRecords());
 
-        String requestedProtocol = properties.getIngestion().getGroupProtocol();
+        String requestedProtocol =
+                forceClassicProtocol ? "classic" : properties.getIngestion().getGroupProtocol();
         if (requestedProtocol != null && !requestedProtocol.isBlank()) {
             props.put("group.protocol", requestedProtocol);
         }
@@ -266,11 +342,17 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
             Set<String> allTopics = adminClient.listTopics().names().get(5, TimeUnit.SECONDS);
             Set<String> matched = discoverEligibleDltTopics(allTopics);
             if (!matched.equals(subscribedTopics)) {
+                boolean wasSubscribed = !subscribedTopics.isEmpty();
                 subscribedTopics.clear();
                 subscribedTopics.addAll(matched);
                 if (!matched.isEmpty()) {
                     consumer.subscribe(List.copyOf(matched));
                     log.info("spring-dlt-deck subscribed to DLT topics: {}", matched);
+                } else if (wasSubscribed) {
+                    consumer.unsubscribe();
+                    topicLag.clear();
+                    totalLag.set(0L);
+                    log.info("spring-dlt-deck unsubscribed (no eligible DLT topics matched)");
                 }
             }
         } catch (Exception ex) {
@@ -309,7 +391,7 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         return eligible;
     }
 
-    private void processPolledRecords(
+    private int processPolledRecords(
             Consumer<byte[], byte[]> consumer, ConsumerRecords<byte[], byte[]> records) {
         List<ConsumerRecord<byte[], byte[]>> allRecords = new ArrayList<>(records.count());
         records.forEach(allRecords::add);
@@ -318,16 +400,30 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         List<List<ConsumerRecord<byte[], byte[]>>> batches =
                 allRecords.stream().gather(Gatherers.windowFixed(windowSize)).toList();
 
+        int totalNewlyInserted = 0;
         for (List<ConsumerRecord<byte[], byte[]>> batch : batches) {
             Instant now = Instant.now(clock);
             List<IngestedDltMessage> mapped = new ArrayList<>(batch.size());
             Map<TopicPartition, OffsetAndMetadata> offsetsToCommit = new LinkedHashMap<>();
-            int quarantinedCount = 0;
-            int reDltCount = 0;
 
             for (ConsumerRecord<byte[], byte[]> rec : batch) {
-                IngestedDltMessage msg = mapRecord(rec, now);
-                mapped.add(msg);
+                mapped.add(mapRecord(rec, now));
+                offsetsToCommit.put(
+                        new TopicPartition(rec.topic(), rec.partition()),
+                        new OffsetAndMetadata(rec.offset() + 1));
+            }
+
+            // Strictly DB commit BEFORE Kafka offset commit AND before side-effecting re-DLT correlation!
+            Set<UUID> insertedIds = messageRepository.ingestBatchReturningInsertedIds(mapped);
+            totalNewlyInserted += insertedIds.size();
+            totalIngestedCount.addAndGet(insertedIds.size());
+
+            int quarantinedCount = 0;
+            int reDltCount = 0;
+            for (IngestedDltMessage msg : mapped) {
+                if (!insertedIds.contains(msg.id())) {
+                    continue; // Already persisted on a prior attempt — never double-count blast-radius!
+                }
                 if (msg.initialStatus() == MessageStatus.QUARANTINED) {
                     quarantinedCount++;
                 }
@@ -335,14 +431,8 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
                     reDltCount++;
                     handleCorrelatedReDlt(msg, now);
                 }
-                offsetsToCommit.put(
-                        new TopicPartition(rec.topic(), rec.partition()),
-                        new OffsetAndMetadata(rec.offset() + 1));
             }
 
-            // Strictly DB commit BEFORE Kafka offset commit!
-            int inserted = messageRepository.ingestBatch(mapped);
-            totalIngestedCount.addAndGet(inserted);
             consumer.commitSync(offsetsToCommit);
 
             DltIngestionBatchEvent jfr = new DltIngestionBatchEvent();
@@ -355,6 +445,7 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
                 jfr.commit();
             }
         }
+        return totalNewlyInserted;
     }
 
     public IngestedDltMessage mapRecord(ConsumerRecord<byte[], byte[]> rec, Instant now) {
@@ -413,7 +504,7 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
             return;
         }
         planRepository.incrementCounters(planId, 0, 0, 0, 0, 0, 1);
-        var decision = blastRadiusGuard.recordCorrelatedReDlt(planId);
+        var decision = blastRadiusCoordinator.recordCorrelatedReDlt(planId);
         if (decision.tripped()) {
             boolean paused = planRepository.updateStatus(
                     planId,
@@ -481,6 +572,17 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         }
     }
 
+    private void notifyBatchIngested() {
+        Runnable hook = onBatchIngested;
+        if (hook != null) {
+            try {
+                hook.run();
+            } catch (Exception ignored) {
+                // Never fail ingestion on UI SSE listener error
+            }
+        }
+    }
+
     private static String sha256Bytes(byte[] bytes) {
         try {
             return LOWER_HEX.formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
@@ -494,6 +596,15 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
             Thread.sleep(millis);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private void sleepInterruptible(long millis) {
+        long remaining = millis;
+        while (remaining > 0 && running.get()) {
+            long step = Math.min(250L, remaining);
+            sleepQuietly(step);
+            remaining -= step;
         }
     }
 }

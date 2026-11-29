@@ -129,6 +129,60 @@ class JdbcStoragePostgresIT {
             var verification = auditRepo.verifyIntegrity();
             assertThat(verification.valid()).isTrue();
             assertThat(verification.totalChecked()).isEqualTo(2);
+
+            // V002 PostgreSQL-specific verification: atomic budget, RETURNING lease sweep, pg_try_advisory_lock,
+            // 2-pod JDBC Blast-Radius, and JDBC IdempotencyKeyStore
+            var fixedClock = Clock.fixed(now, ZoneOffset.UTC);
+            var idemStore = new io.github.duhanguler.dltdeck.storage.jdbc.repository.JdbcIdempotencyKeyStore(
+                    ds, DltDeckDatabaseDialect.POSTGRESQL, fixedClock, java.time.Duration.ofHours(1));
+            var brPodA = new io.github.duhanguler.dltdeck.storage.jdbc.repository.JdbcBlastRadiusCoordinator(
+                    ds, fixedClock, 4, 0.25, java.time.Duration.ofMinutes(10));
+            var brPodB = new io.github.duhanguler.dltdeck.storage.jdbc.repository.JdbcBlastRadiusCoordinator(
+                    ds, fixedClock, 4, 0.25, java.time.Duration.ofMinutes(10));
+            var retentionLock = new io.github.duhanguler.dltdeck.storage.jdbc.repository.JdbcRetentionLock(
+                    ds, DltDeckDatabaseDialect.POSTGRESQL);
+
+            UUID m3 = UUID.randomUUID();
+            UUID m4 = UUID.randomUUID();
+            var insertedIds = msgRepo.ingestBatchReturningInsertedIds(List.of(
+                    new IngestedDltMessage(
+                            m3, "payments.dlt", 0, 20L, "payments", 0, 20L, "cg", "key-b".getBytes(StandardCharsets.UTF_8),
+                            1, "kfp-b", "{\"seq\":3}".getBytes(StandardCharsets.UTF_8), PayloadFormat.JSON, null, 9,
+                            "fp-pg", "Ex", "Ex", "err", "stack", FailureCategory.TRANSIENT_DOWNSTREAM, "retry",
+                            0, MessageStatus.NEW, null, Map.of(), now),
+                    new IngestedDltMessage(
+                            m4, "payments.dlt", 0, 21L, "payments", 0, 21L, "cg", "key-c".getBytes(StandardCharsets.UTF_8),
+                            2, "kfp-c", "{\"seq\":4}".getBytes(StandardCharsets.UTF_8), PayloadFormat.JSON, null, 9,
+                            "fp-pg", "Ex", "Ex", "err", "stack", FailureCategory.TRANSIENT_DOWNSTREAM, "retry",
+                            0, MessageStatus.PUBLISHED, null, Map.of(), now.minus(java.time.Duration.ofDays(60)))));
+            assertThat(insertedIds).containsExactlyInAnyOrder(m3, m4);
+
+            assertThat(planRepo.updateStatus(planId, ReplayPlanStatus.APPROVED, ReplayPlanStatus.RUNNING, null)).isTrue();
+            var claimedM3 = msgRepo.claimForReplayWithBudget(m3, planId, "pod-a", now.plusSeconds(5), now);
+            assertThat(claimedM3).isPresent();
+            // Atomic PostgreSQL UPDATE ... FOR UPDATE SKIP LOCKED RETURNING * lease sweep
+            var swept = msgRepo.sweepExpiredLeasesToIndeterminate(now.plusSeconds(30), 10);
+            assertThat(swept).extracting(io.github.duhanguler.dltdeck.core.model.DltMessageSummary::id).containsExactly(m3);
+            assertThat(swept.getFirst().lastErrorReason()).isEqualTo("LEASE_EXPIRED_BEFORE_TX2");
+
+            assertThat(idemStore.markIfAbsent("pg-idem-1")).isTrue();
+            assertThat(idemStore.markIfAbsent("pg-idem-1")).isFalse();
+
+            brPodA.recordPublished(planId);
+            brPodA.recordPublished(planId);
+            brPodB.recordCorrelatedReDlt(planId);
+            assertThat(brPodB.recordCorrelatedReDlt(planId).tripped()).isTrue();
+
+            boolean lockAcquired = retentionLock.tryExecuteLocked(() -> {
+                int purged = msgRepo.purgeOlderThan(
+                        now.minus(java.time.Duration.ofDays(30)),
+                        java.util.Set.of(MessageStatus.PUBLISHED, MessageStatus.DISCARDED, MessageStatus.QUARANTINED),
+                        100);
+                assertThat(purged).isEqualTo(1);
+            });
+            assertThat(lockAcquired).isTrue();
+            assertThat(msgRepo.findDetailById(m4)).isEmpty();
+            assertThat(msgRepo.findDetailById(m3)).isPresent();
         }
     }
 }

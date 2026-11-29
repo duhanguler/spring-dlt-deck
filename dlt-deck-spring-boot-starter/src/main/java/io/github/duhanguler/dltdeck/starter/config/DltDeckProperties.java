@@ -15,6 +15,7 @@ public class DltDeckProperties {
     private boolean enabled = true;
     private String basePath = "/dlt-deck";
     private String podId = "dlt-deck-" + ProcessHandle.current().pid();
+    private final Kafka kafka = new Kafka();
     private final Ingestion ingestion = new Ingestion();
     private final Replay replay = new Replay();
     private final Storage storage = new Storage();
@@ -47,6 +48,10 @@ public class DltDeckProperties {
         this.podId = podId;
     }
 
+    public Kafka getKafka() {
+        return kafka;
+    }
+
     public Ingestion getIngestion() {
         return ingestion;
     }
@@ -65,6 +70,72 @@ public class DltDeckProperties {
 
     public Ui getUi() {
         return ui;
+    }
+
+    public static class Kafka {
+        private @Nullable String bootstrapServers;
+        private @Nullable String securityProtocol;
+        private boolean inheritSpringKafkaProperties = true;
+        private java.util.Map<String, String> properties = new java.util.LinkedHashMap<>();
+        private java.util.Map<String, String> consumerProperties = new java.util.LinkedHashMap<>();
+        private java.util.Map<String, String> producerProperties = new java.util.LinkedHashMap<>();
+        private java.util.Map<String, String> adminProperties = new java.util.LinkedHashMap<>();
+
+        public @Nullable String getBootstrapServers() {
+            return bootstrapServers;
+        }
+
+        public void setBootstrapServers(@Nullable String bootstrapServers) {
+            this.bootstrapServers = bootstrapServers;
+        }
+
+        public @Nullable String getSecurityProtocol() {
+            return securityProtocol;
+        }
+
+        public void setSecurityProtocol(@Nullable String securityProtocol) {
+            this.securityProtocol = securityProtocol;
+        }
+
+        public boolean isInheritSpringKafkaProperties() {
+            return inheritSpringKafkaProperties;
+        }
+
+        public void setInheritSpringKafkaProperties(boolean inheritSpringKafkaProperties) {
+            this.inheritSpringKafkaProperties = inheritSpringKafkaProperties;
+        }
+
+        public java.util.Map<String, String> getProperties() {
+            return properties;
+        }
+
+        public void setProperties(java.util.Map<String, String> properties) {
+            this.properties = properties;
+        }
+
+        public java.util.Map<String, String> getConsumerProperties() {
+            return consumerProperties;
+        }
+
+        public void setConsumerProperties(java.util.Map<String, String> consumerProperties) {
+            this.consumerProperties = consumerProperties;
+        }
+
+        public java.util.Map<String, String> getProducerProperties() {
+            return producerProperties;
+        }
+
+        public void setProducerProperties(java.util.Map<String, String> producerProperties) {
+            this.producerProperties = producerProperties;
+        }
+
+        public java.util.Map<String, String> getAdminProperties() {
+            return adminProperties;
+        }
+
+        public void setAdminProperties(java.util.Map<String, String> adminProperties) {
+            this.adminProperties = adminProperties;
+        }
     }
 
     public static class Ingestion {
@@ -193,6 +264,8 @@ public class DltDeckProperties {
         private Duration stripeLeaseDuration = Duration.ofSeconds(30);
         private Duration messageLeaseDuration = Duration.ofSeconds(30);
         private Duration indeterminateSweepInterval = Duration.ofSeconds(15);
+        private Duration planPollInterval = Duration.ofSeconds(2);
+        private Duration publishTimeout = Duration.ofSeconds(10);
         private int merkleCheckpointBatchSize = 50;
         private int blastRadiusWindowSize = 10;
         private double blastRadiusMaxReDltRatio = 0.25;
@@ -240,6 +313,22 @@ public class DltDeckProperties {
 
         public void setIndeterminateSweepInterval(Duration indeterminateSweepInterval) {
             this.indeterminateSweepInterval = indeterminateSweepInterval;
+        }
+
+        public Duration getPlanPollInterval() {
+            return planPollInterval;
+        }
+
+        public void setPlanPollInterval(Duration planPollInterval) {
+            this.planPollInterval = planPollInterval;
+        }
+
+        public Duration getPublishTimeout() {
+            return publishTimeout;
+        }
+
+        public void setPublishTimeout(Duration publishTimeout) {
+            this.publishTimeout = publishTimeout;
         }
 
         public int getMerkleCheckpointBatchSize() {
@@ -308,13 +397,19 @@ public class DltDeckProperties {
     }
 
     public static class Storage {
+        public static final String DEFAULT_DEV_HMAC_SECRET = "dlt-deck-default-dev-hmac-secret-change-in-prod-32b";
+
         private boolean autoMigrate = true;
         private int maxPayloadBytes = 1_048_576;
         private int compressionThresholdBytes = 4096;
         private boolean gzipCompression = true;
         private Duration retentionTtl = Duration.ofDays(30);
         private int retentionPurgeBatchSize = 1000;
-        private String cursorHmacSecret = "dlt-deck-default-dev-hmac-secret-change-in-prod-32b";
+        private boolean retentionPurgeEnabled = true;
+        private Duration retentionPurgeInterval = Duration.ofHours(1);
+        private boolean retentionPurgeTerminalOnly = true;
+        private Duration idempotencyKeyTtl = Duration.ofDays(7);
+        private String cursorHmacSecret = DEFAULT_DEV_HMAC_SECRET;
 
         public boolean isAutoMigrate() {
             return autoMigrate;
@@ -364,6 +459,38 @@ public class DltDeckProperties {
             this.retentionPurgeBatchSize = retentionPurgeBatchSize;
         }
 
+        public boolean isRetentionPurgeEnabled() {
+            return retentionPurgeEnabled;
+        }
+
+        public void setRetentionPurgeEnabled(boolean retentionPurgeEnabled) {
+            this.retentionPurgeEnabled = retentionPurgeEnabled;
+        }
+
+        public Duration getRetentionPurgeInterval() {
+            return retentionPurgeInterval;
+        }
+
+        public void setRetentionPurgeInterval(Duration retentionPurgeInterval) {
+            this.retentionPurgeInterval = retentionPurgeInterval;
+        }
+
+        public boolean isRetentionPurgeTerminalOnly() {
+            return retentionPurgeTerminalOnly;
+        }
+
+        public void setRetentionPurgeTerminalOnly(boolean retentionPurgeTerminalOnly) {
+            this.retentionPurgeTerminalOnly = retentionPurgeTerminalOnly;
+        }
+
+        public Duration getIdempotencyKeyTtl() {
+            return idempotencyKeyTtl;
+        }
+
+        public void setIdempotencyKeyTtl(Duration idempotencyKeyTtl) {
+            this.idempotencyKeyTtl = idempotencyKeyTtl;
+        }
+
         public String getCursorHmacSecret() {
             return cursorHmacSecret;
         }
@@ -376,6 +503,7 @@ public class DltDeckProperties {
     public static class Security {
         private boolean enabled = true;
         private boolean csrfEnabled = true;
+        private boolean failOnDefaultSecrets = false;
         private @Nullable String viewerRole = "DLT_VIEWER";
         private @Nullable String operatorRole = "DLT_OPERATOR";
         private @Nullable String approverRole = "DLT_APPROVER";
@@ -394,6 +522,14 @@ public class DltDeckProperties {
 
         public void setCsrfEnabled(boolean csrfEnabled) {
             this.csrfEnabled = csrfEnabled;
+        }
+
+        public boolean isFailOnDefaultSecrets() {
+            return failOnDefaultSecrets;
+        }
+
+        public void setFailOnDefaultSecrets(boolean failOnDefaultSecrets) {
+            this.failOnDefaultSecrets = failOnDefaultSecrets;
         }
 
         public @Nullable String getViewerRole() {
@@ -424,6 +560,9 @@ public class DltDeckProperties {
     public static class Ui {
         private boolean enabled = true;
         private String title = "spring-dlt-deck";
+        private Duration metricsCacheTtl = Duration.ofSeconds(2);
+        private Duration sseHeartbeatInterval = Duration.ofSeconds(5);
+        private int maxSseClients = 64;
 
         public boolean isEnabled() {
             return enabled;
@@ -439,6 +578,30 @@ public class DltDeckProperties {
 
         public void setTitle(String title) {
             this.title = title;
+        }
+
+        public Duration getMetricsCacheTtl() {
+            return metricsCacheTtl;
+        }
+
+        public void setMetricsCacheTtl(Duration metricsCacheTtl) {
+            this.metricsCacheTtl = metricsCacheTtl;
+        }
+
+        public Duration getSseHeartbeatInterval() {
+            return sseHeartbeatInterval;
+        }
+
+        public void setSseHeartbeatInterval(Duration sseHeartbeatInterval) {
+            this.sseHeartbeatInterval = sseHeartbeatInterval;
+        }
+
+        public int getMaxSseClients() {
+            return maxSseClients;
+        }
+
+        public void setMaxSseClients(int maxSseClients) {
+            this.maxSseClients = maxSseClients;
         }
     }
 }

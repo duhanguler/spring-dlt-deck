@@ -23,5 +23,9 @@ public interface StripeLeaseStore {
 
     void pauseAllStripes(UUID planId);
 
+    int resumePausedStripes(UUID planId);
+
+    boolean hasWorkableStripes(UUID planId, Instant now);
+
     List<PlanStripeLease> findStripes(UUID planId);
 }
