@@ -111,7 +111,8 @@ class IngestionResilienceAndConnectHeadersIT {
             try {
                 long deadline = System.currentTimeMillis() + 25_000L;
                 while (System.currentTimeMillis() < deadline
-                        && realMsgRepo.listMessages(dltTopic, null, null, null, 10).items().isEmpty()) {
+                        && (realMsgRepo.listMessages(dltTopic, null, null, null, 10).items().isEmpty()
+                                || engine.consecutiveErrors() > 0)) {
                     Thread.sleep(200L);
                 }
 
@@ -157,13 +158,18 @@ class IngestionResilienceAndConnectHeadersIT {
         }
 
         @Override
-        public List<io.github.duhanguler.dltdeck.core.model.FingerprintCluster> listClusters(String dltTopic, int limit) {
+        public List<io.github.duhanguler.dltdeck.core.model.FingerprintCluster> listClusters(
+                @org.jspecify.annotations.Nullable String dltTopic, int limit) {
             return delegate.listClusters(dltTopic, limit);
         }
 
         @Override
         public io.github.duhanguler.dltdeck.core.model.KeysetPage<io.github.duhanguler.dltdeck.core.model.DltMessageSummary> listMessages(
-                String dltTopic, String fingerprint, MessageStatus status, String cursor, int limit) {
+                @org.jspecify.annotations.Nullable String dltTopic,
+                @org.jspecify.annotations.Nullable String fingerprint,
+                @org.jspecify.annotations.Nullable MessageStatus status,
+                @org.jspecify.annotations.Nullable String cursor,
+                int limit) {
             return delegate.listMessages(dltTopic, fingerprint, status, cursor, limit);
         }
 
@@ -173,13 +179,20 @@ class IngestionResilienceAndConnectHeadersIT {
         }
 
         @Override
-        public int countEligibleForPlan(String dltTopicFilter, String fingerprintFilter, int maxRecords) {
+        public int countEligibleForPlan(
+                @org.jspecify.annotations.Nullable String dltTopicFilter,
+                @org.jspecify.annotations.Nullable String fingerprintFilter,
+                int maxRecords) {
             return delegate.countEligibleForPlan(dltTopicFilter, fingerprintFilter, maxRecords);
         }
 
         @Override
         public List<io.github.duhanguler.dltdeck.core.model.DltMessageSummary> findEligibleForStripe(
-                String dltTopicFilter, String fingerprintFilter, int stripeCount, int stripeId, int limit) {
+                @org.jspecify.annotations.Nullable String dltTopicFilter,
+                @org.jspecify.annotations.Nullable String fingerprintFilter,
+                int stripeCount,
+                int stripeId,
+                int limit) {
             return delegate.findEligibleForStripe(dltTopicFilter, fingerprintFilter, stripeCount, stripeId, limit);
         }
 
@@ -200,7 +213,12 @@ class IngestionResilienceAndConnectHeadersIT {
         }
 
         @Override
-        public int blockSubsequentForKey(UUID planId, String dltTopic, String keyFingerprint, UUID excludeMessageId, java.time.Instant now) {
+        public int blockSubsequentForKey(
+                UUID planId,
+                String dltTopic,
+                String keyFingerprint,
+                @org.jspecify.annotations.Nullable UUID excludeMessageId,
+                java.time.Instant now) {
             return delegate.blockSubsequentForKey(planId, dltTopic, keyFingerprint, excludeMessageId, now);
         }
 

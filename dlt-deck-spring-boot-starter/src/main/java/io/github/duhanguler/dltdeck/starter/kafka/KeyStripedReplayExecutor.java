@@ -539,11 +539,13 @@ public class KeyStripedReplayExecutor implements SmartLifecycle {
 
     private ReplayPlan finalizePlanIfAllStripesDone(UUID planId) {
         List<PlanStripeLease> stripes = stripeLeaseStore.findStripes(planId);
+        boolean noActiveStripes = !stripes.isEmpty()
+                && stripes.stream().noneMatch(s -> s.status() == PlanStripeLease.StripeStatus.ACTIVE);
         boolean allCompleted = !stripes.isEmpty()
                 && stripes.stream().allMatch(s -> s.status() == PlanStripeLease.StripeStatus.COMPLETED);
         ReplayPlan current = planRepository.findById(planId).orElseThrow();
         boolean budgetExhausted = current.totalClaimed() >= current.maxRecords();
-        if ((allCompleted || budgetExhausted) && current.status() == ReplayPlanStatus.RUNNING) {
+        if (noActiveStripes && (allCompleted || budgetExhausted) && current.status() == ReplayPlanStatus.RUNNING) {
             ReplayPlanStatus terminal = (current.totalFailed() > 0
                             || current.totalIndeterminate() > 0
                             || current.totalBlockedHol() > 0)

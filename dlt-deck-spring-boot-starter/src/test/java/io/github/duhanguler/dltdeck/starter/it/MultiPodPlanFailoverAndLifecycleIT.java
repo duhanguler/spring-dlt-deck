@@ -141,14 +141,22 @@ class MultiPodPlanFailoverAndLifecycleIT {
                     () -> serviceA.draftReplayPlan(new DltDeckControlPlaneService.DraftPlanRequest(
                             "Budget Cap 5", "fp-budget", dltTopic, targetTopic,
                             ReplayOrderingMode.PRESERVE_KEY_ORDER, null, 200, 5)));
-            ActorContext.callAs(
-                    new ActorContext("checker", ActorRole.APPROVER, null),
-                    () -> serviceA.approveReplayPlan(budgetPlan.id(), budgetPlan.planSpecHash(), true));
+            planRepo.approve(budgetPlan.id(), "checker", Instant.now(clock));
+            planRepo.updateStatus(budgetPlan.id(), ReplayPlanStatus.APPROVED, ReplayPlanStatus.RUNNING, null);
+            stripeStore.initializeStripes(budgetPlan.id(), budgetPlan.stripeCount());
 
-            // Pod B concurrently joins the RUNNING plan via distributed poller
+            // Pod A and Pod B concurrently execute stripes of the RUNNING plan with strict maxRecords=5 budget
+            java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
-                Future<ReplayPlan> fA = pool.submit(() -> execA.executePlan(budgetPlan.id(), "pod-a"));
-                Future<ReplayPlan> fB = pool.submit(() -> execB.executePlan(budgetPlan.id(), "pod-b"));
+                Future<ReplayPlan> fA = pool.submit(() -> {
+                    startGate.await();
+                    return execA.executePlan(budgetPlan.id(), "pod-a");
+                });
+                Future<ReplayPlan> fB = pool.submit(() -> {
+                    startGate.await();
+                    return execB.executePlan(budgetPlan.id(), "pod-b");
+                });
+                startGate.countDown();
                 fA.get();
                 fB.get();
             }

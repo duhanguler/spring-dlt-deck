@@ -43,6 +43,8 @@ import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.UnknownServerException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.jspecify.annotations.Nullable;
@@ -193,11 +195,12 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
 
     private void runLoop() {
         long backoffMs = INITIAL_BACKOFF_MS;
+        boolean forceClassicProtocol = false;
         try {
             while (running.get()) {
                 Consumer<byte[], byte[]> consumer = null;
                 try {
-                    consumer = createConsumerWithFallback();
+                    consumer = createConsumerWithFallback(forceClassicProtocol);
                     activeConsumer = consumer;
                     subscribedTopics.clear();
 
@@ -260,6 +263,12 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
                     if (!running.get()) {
                         break;
                     }
+                    if (!forceClassicProtocol && isKip848ProtocolRejection(ex)) {
+                        forceClassicProtocol = true;
+                        log.warn(
+                                "Broker rejected KIP-848 consumer group protocol ({}); falling back to classic group.protocol on retry",
+                                ex.getClass().getSimpleName());
+                    }
                     int errCount = consecutiveErrors.incrementAndGet();
                     lastErrorAt.set(Instant.now(clock));
                     log.error(
@@ -281,6 +290,20 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         }
     }
 
+    private boolean isKip848ProtocolRejection(Throwable ex) {
+        String configured = properties.getIngestion().getGroupProtocol();
+        if ("classic".equalsIgnoreCase(configured)) {
+            return false;
+        }
+        Throwable cur = ex;
+        for (int depth = 0; cur != null && depth < 10; depth++, cur = cur.getCause()) {
+            if (cur instanceof UnsupportedVersionException || cur instanceof UnknownServerException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void closeConsumerQuietly(@Nullable Consumer<byte[], byte[]> consumer) {
         if (consumer != null) {
             try {
@@ -291,7 +314,7 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         }
     }
 
-    private Consumer<byte[], byte[]> createConsumerWithFallback() {
+    private Consumer<byte[], byte[]> createConsumerWithFallback(boolean forceClassicProtocol) {
         Map<String, Object> props = new LinkedHashMap<>(baseConsumerProps);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, properties.getIngestion().getGroupId());
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
@@ -300,7 +323,8 @@ public final class DltBatchIngestionEngine implements SmartLifecycle {
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, properties.getIngestion().getMaxPollRecords());
 
-        String requestedProtocol = properties.getIngestion().getGroupProtocol();
+        String requestedProtocol =
+                forceClassicProtocol ? "classic" : properties.getIngestion().getGroupProtocol();
         if (requestedProtocol != null && !requestedProtocol.isBlank()) {
             props.put("group.protocol", requestedProtocol);
         }

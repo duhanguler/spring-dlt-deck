@@ -181,10 +181,11 @@ class CrashRecoveryIndeterminateIT {
                     }
                 }
                 assertThat(delivered).isNotNull();
+                ConsumerRecord<byte[], byte[]> nonNullDelivered = java.util.Objects.requireNonNull(delivered);
                 DltDeckIdempotentReplayFilter filter = new DltDeckIdempotentReplayFilter();
-                assertThat(filter.extractIdempotencyKey(delivered)).hasSize(64);
-                assertThat(filter.shouldProcess(delivered)).isTrue();
-                assertThat(filter.shouldProcess(delivered)).isFalse(); // consumer-side deduplication prevents duplicate!
+                assertThat(filter.extractIdempotencyKey(nonNullDelivered)).hasSize(64);
+                assertThat(filter.shouldProcess(nonNullDelivered)).isTrue();
+                assertThat(filter.shouldProcess(nonNullDelivered)).isFalse(); // consumer-side deduplication prevents duplicate!
             }
         }
     }

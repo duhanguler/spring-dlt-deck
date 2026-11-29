@@ -22,7 +22,8 @@ public final class SharedContainers {
             .withStartupAttempts(2)
             .withReuse(false);
 
-    public static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka-native:4.0.0")
+    public static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka-native:4.2.0")
+            .withEnv("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS", "3")
             .withStartupTimeout(Duration.ofMinutes(2))
             .withStartupAttempts(2)
             .withReuse(false);
