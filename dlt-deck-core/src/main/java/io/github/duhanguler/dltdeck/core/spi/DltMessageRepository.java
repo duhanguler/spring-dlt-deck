@@ -33,6 +33,11 @@ public interface DltMessageRepository {
 
     List<FingerprintCluster> listClusters(@Nullable String dltTopic, int limit);
 
+    default List<FingerprintCluster> listClusters(
+            @Nullable String dltTopic, @Nullable Set<String> allowedTopics, int limit) {
+        return listClusters(dltTopic, limit);
+    }
+
     KeysetPage<DltMessageSummary> listMessages(
             @Nullable String dltTopic,
             @Nullable String fingerprint,
@@ -45,11 +50,49 @@ public interface DltMessageRepository {
         return listMessages(criteria.dltTopic(), criteria.fingerprint(), criteria.status(), cursor, limit);
     }
 
+    default KeysetPage<DltMessageSummary> searchMessages(
+            MessageSearchCriteria criteria,
+            @Nullable Set<String> allowedTopics,
+            @Nullable String cursor,
+            int limit) {
+        return searchMessages(criteria, cursor, limit);
+    }
+
+    default Set<String> listDistinctTopics() {
+        return Set.of();
+    }
+
     default MessageAggregateStats aggregateStats() {
         return MessageAggregateStats.empty();
     }
 
+    default MessageAggregateStats aggregateStatsForTopics(Set<String> allowedTopics) {
+        return allowedTopics.isEmpty() ? MessageAggregateStats.empty() : aggregateStats();
+    }
+
     Optional<DltMessageDetail> findDetailById(UUID messageId);
+
+    default List<BulkCandidate> findBulkCandidatesByIds(List<UUID> ids) {
+        return List.of();
+    }
+
+    default List<BulkCandidate> findBulkCandidatesByFilter(
+            @Nullable String dltTopic,
+            @Nullable String fingerprint,
+            @Nullable Set<String> allowedTopics,
+            Set<MessageStatus> allowedStatuses,
+            int limit) {
+        return List.of();
+    }
+
+    default int bulkUpdateStatus(
+            List<UUID> ids,
+            Set<MessageStatus> allowedFromStatuses,
+            MessageStatus targetStatus,
+            @Nullable String errorReason,
+            Instant now) {
+        return 0;
+    }
 
     int countEligibleForPlan(@Nullable String dltTopicFilter, @Nullable String fingerprintFilter, int maxRecords);
 
@@ -88,7 +131,8 @@ public interface DltMessageRepository {
             UUID messageId, UUID planId, String leaseOwner, Instant leaseExpiresAt, Instant now);
 
     /**
-     * Short TX1 with atomic multi-pod plan budget reservation ({@code total_claimed < max_records} and {@code status = 'RUNNING'}).
+     * Short TX1 with atomic multi-pod plan budget reservation (supports both {@code RUNNING} up to {@code max_records}
+     * and {@code CANARY_RUNNING} up to {@code LEAST(canary_count, max_records)}; blocks {@code CANARY_SOAKING}).
      */
     default Optional<ClaimedMessage> claimForReplayWithBudget(
             UUID messageId, UUID planId, String leaseOwner, Instant leaseExpiresAt, Instant now) {
@@ -148,4 +192,6 @@ public interface DltMessageRepository {
     }
 
     record ClaimedMessage(DltMessageDetail detail, long fencingToken) {}
+
+    record BulkCandidate(UUID id, String dltTopic, MessageStatus status) {}
 }

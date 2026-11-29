@@ -40,7 +40,9 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
                             total_claimed, total_published, total_failed,
                             total_indeterminate, total_blocked_hol, total_re_dlt,
                             created_at, approved_at, completed_at,
-                            stripe_count, target_message_id, key_fingerprint_filter
+                            stripe_count, target_message_id, key_fingerprint_filter,
+                            canary_count, canary_soak_seconds, canary_max_failures,
+                            canary_soak_until, canary_baseline_re_dlt, canary_target_claimed, canary_passed
                         ) VALUES (
                             :id, :name, :fpFilter, :topicFilter, :targetTopic,
                             :orderingMode, :patchJson, :rateLimit, :maxRecords,
@@ -48,7 +50,9 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
                             :createdBy, :approvedBy, :rejectionReason,
                             :claimed, :published, :failed, :indeterminate, :blockedHol, :reDlt,
                             :createdAt, :approvedAt, :completedAt,
-                            :stripeCount, :targetMessageId, :keyFingerprintFilter
+                            :stripeCount, :targetMessageId, :keyFingerprintFilter,
+                            :canaryCount, :canarySoakSeconds, :canaryMaxFailures,
+                            :canarySoakUntil, :canaryBaselineReDlt, :canaryTargetClaimed, :canaryPassed
                         )
                         """)
                 .param("id", plan.id())
@@ -79,6 +83,13 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
                 .param("stripeCount", plan.stripeCount())
                 .param("targetMessageId", plan.targetMessageId())
                 .param("keyFingerprintFilter", plan.keyFingerprintFilter())
+                .param("canaryCount", plan.canaryCount())
+                .param("canarySoakSeconds", plan.canarySoakSeconds())
+                .param("canaryMaxFailures", plan.canaryMaxFailures())
+                .param("canarySoakUntil", toNullableTs(plan.canarySoakUntil()))
+                .param("canaryBaselineReDlt", plan.canaryBaselineReDlt())
+                .param("canaryTargetClaimed", plan.effectiveCanaryTargetClaimed())
+                .param("canaryPassed", plan.canaryPassed())
                 .update());
         return plan;
     }
@@ -102,6 +113,24 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
     }
 
     @Override
+    public List<ReplayPlan> listRecentForTopics(java.util.Set<String> allowedTopics, int limit) {
+        if (allowedTopics.isEmpty()) {
+            return List.of();
+        }
+        return jdbcClient
+                .sql("""
+                        SELECT * FROM dlt_deck_replay_plans
+                        WHERE dlt_topic_filter IN (:topics)
+                        ORDER BY created_at DESC
+                        LIMIT :limit
+                        """)
+                .param("topics", List.copyOf(allowedTopics))
+                .param("limit", Math.clamp(limit, 1, 200))
+                .query(JdbcReplayPlanRepository::mapPlan)
+                .list();
+    }
+
+    @Override
     public List<ReplayPlan> findByStatus(ReplayPlanStatus status) {
         return jdbcClient
                 .sql("SELECT * FROM dlt_deck_replay_plans WHERE status = :status ORDER BY created_at ASC")
@@ -115,6 +144,29 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
         java.util.Map<ReplayPlanStatus, Long> counts = new java.util.EnumMap<>(ReplayPlanStatus.class);
         jdbcClient
                 .sql("SELECT status, COUNT(*) AS cnt FROM dlt_deck_replay_plans GROUP BY status")
+                .query((rs, _) -> {
+                    ReplayPlanStatus status = ReplayPlanStatus.valueOf(rs.getString("status"));
+                    counts.put(status, rs.getLong("cnt"));
+                    return status;
+                })
+                .list();
+        return counts;
+    }
+
+    @Override
+    public java.util.Map<ReplayPlanStatus, Long> countByStatusForTopics(java.util.Set<String> allowedTopics) {
+        if (allowedTopics.isEmpty()) {
+            return java.util.Map.of();
+        }
+        java.util.Map<ReplayPlanStatus, Long> counts = new java.util.EnumMap<>(ReplayPlanStatus.class);
+        jdbcClient
+                .sql("""
+                        SELECT status, COUNT(*) AS cnt
+                        FROM dlt_deck_replay_plans
+                        WHERE dlt_topic_filter IN (:topics)
+                        GROUP BY status
+                        """)
+                .param("topics", List.copyOf(allowedTopics))
                 .query((rs, _) -> {
                     ReplayPlanStatus status = ReplayPlanStatus.valueOf(rs.getString("status"));
                     counts.put(status, rs.getLong("cnt"));
@@ -171,7 +223,7 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
                                     rejection_reason = :reason,
                                     completed_at = :cancelledAt
                                 WHERE id = :id
-                                  AND status IN ('PENDING_APPROVAL', 'APPROVED', 'RUNNING', 'PAUSED', 'PAUSED_BLAST_RADIUS')
+                                  AND status IN ('PENDING_APPROVAL', 'APPROVED', 'CANARY_RUNNING', 'CANARY_SOAKING', 'RUNNING', 'PAUSED', 'PAUSED_BLAST_RADIUS')
                                 """)
                         .param("reason", "Cancelled by " + cancelledBy + ": " + reason)
                         .param("cancelledAt", Timestamp.from(AuditHashChain.normalizeTimestamp(cancelledAt)))
@@ -183,20 +235,105 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
 
     @Override
     public boolean resume(UUID planId, ReplayPlanStatus expectedCurrent) {
-        if (!expectedCurrent.isResumable()) {
+        return resumeToStatus(planId, expectedCurrent, ReplayPlanStatus.RUNNING, false);
+    }
+
+    @Override
+    public boolean resumeToStatus(
+            UUID planId, ReplayPlanStatus expectedCurrent, ReplayPlanStatus targetStatus, boolean markCanaryPassed) {
+        if (!expectedCurrent.isResumable()
+                || (targetStatus != ReplayPlanStatus.RUNNING && targetStatus != ReplayPlanStatus.CANARY_RUNNING)) {
             return false;
         }
+        Boolean ok = txTemplate.execute(_ -> {
+            if (targetStatus == ReplayPlanStatus.CANARY_RUNNING) {
+                return jdbcClient
+                                .sql("""
+                                        UPDATE dlt_deck_replay_plans
+                                        SET status = 'CANARY_RUNNING',
+                                            completed_at = NULL,
+                                            canary_soak_until = NULL,
+                                            canary_baseline_re_dlt = total_re_dlt,
+                                            canary_target_claimed = CASE
+                                                WHEN total_claimed + canary_count < max_records THEN total_claimed + canary_count
+                                                ELSE max_records
+                                            END
+                                        WHERE id = :id AND status = :expectedCurrent
+                                        """)
+                                .param("id", planId)
+                                .param("expectedCurrent", expectedCurrent.name())
+                                .update()
+                        > 0;
+            }
+            return jdbcClient
+                            .sql("""
+                                    UPDATE dlt_deck_replay_plans
+                                    SET status = 'RUNNING',
+                                        completed_at = NULL,
+                                        canary_soak_until = NULL,
+                                        canary_passed = CASE WHEN :markPassed = true THEN TRUE ELSE canary_passed END
+                                    WHERE id = :id AND status = :expectedCurrent
+                                    """)
+                            .param("markPassed", markCanaryPassed)
+                            .param("id", planId)
+                            .param("expectedCurrent", expectedCurrent.name())
+                            .update()
+                    > 0;
+        });
+        return Boolean.TRUE.equals(ok);
+    }
+
+    @Override
+    public boolean enterCanarySoaking(UUID planId, Instant soakUntil, int baselineReDlt) {
         Boolean ok = txTemplate.execute(_ -> jdbcClient
                         .sql("""
                                 UPDATE dlt_deck_replay_plans
-                                SET status = 'RUNNING',
-                                    completed_at = NULL
-                                WHERE id = :id AND status = :expectedCurrent
+                                SET status = 'CANARY_SOAKING',
+                                    canary_soak_until = :soakUntil,
+                                    canary_baseline_re_dlt = :baselineReDlt
+                                WHERE id = :id AND status = 'CANARY_RUNNING'
                                 """)
+                        .param("soakUntil", Timestamp.from(AuditHashChain.normalizeTimestamp(soakUntil)))
+                        .param("baselineReDlt", Math.max(0, baselineReDlt))
                         .param("id", planId)
-                        .param("expectedCurrent", expectedCurrent.name())
                         .update()
                 > 0);
+        return Boolean.TRUE.equals(ok);
+    }
+
+    @Override
+    public boolean promoteCanaryToRunningAndResetStripes(UUID planId, Instant now) {
+        Boolean ok = txTemplate.execute(_ -> {
+            int promoted = jdbcClient
+                    .sql("""
+                            UPDATE dlt_deck_replay_plans
+                            SET status = 'RUNNING',
+                                canary_passed = TRUE,
+                                canary_soak_until = NULL
+                            WHERE id = :id
+                              AND status = 'CANARY_SOAKING'
+                              AND (canary_soak_until IS NULL OR canary_soak_until <= :now)
+                            """)
+                    .param("id", planId)
+                    .param("now", Timestamp.from(AuditHashChain.normalizeTimestamp(now)))
+                    .update();
+            if (promoted == 0) {
+                return false;
+            }
+            // Atomically reset ALL stripes (including those COMPLETED under the canary cap) with bumped fencing_token
+            jdbcClient
+                    .sql("""
+                            UPDATE dlt_deck_plan_stripes
+                            SET status = 'PENDING',
+                                lease_owner = NULL,
+                                lease_expires_at = NULL,
+                                fencing_token = fencing_token + 1
+                            WHERE plan_id = :id
+                            """)
+                    .param("id", planId)
+                    .update();
+            return true;
+        });
         return Boolean.TRUE.equals(ok);
     }
 
@@ -285,6 +422,13 @@ public final class JdbcReplayPlanRepository implements ReplayPlanRepository {
                 JdbcDltMessageRepository.readNullableInstant(rs, "completed_at"),
                 rs.getInt("stripe_count"),
                 JdbcDltMessageRepository.readNullableUuid(rs, "target_message_id"),
-                rs.getString("key_fingerprint_filter"));
+                rs.getString("key_fingerprint_filter"),
+                rs.getInt("canary_count"),
+                rs.getInt("canary_soak_seconds"),
+                rs.getInt("canary_max_failures"),
+                JdbcDltMessageRepository.readNullableInstant(rs, "canary_soak_until"),
+                rs.getInt("canary_baseline_re_dlt"),
+                rs.getInt("canary_target_claimed"),
+                rs.getBoolean("canary_passed"));
     }
 }

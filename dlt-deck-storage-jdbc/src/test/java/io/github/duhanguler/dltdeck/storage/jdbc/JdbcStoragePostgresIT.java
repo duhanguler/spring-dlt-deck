@@ -183,6 +183,54 @@ class JdbcStoragePostgresIT {
             assertThat(lockAcquired).isTrue();
             assertThat(msgRepo.findDetailById(m4)).isEmpty();
             assertThat(msgRepo.findDetailById(m3)).isPresent();
+
+            // V003 PostgreSQL 17 verification: topic-pushdown RBAC, bulkUpdateStatus, canary budget & atomic promotion
+            UUID c1 = UUID.randomUUID();
+            UUID c2 = UUID.randomUUID();
+            msgRepo.ingestBatch(List.of(
+                    new IngestedDltMessage(
+                            c1, "orders.dlt", 0, 1L, "orders", 0, 1L, "cg", "ok1".getBytes(StandardCharsets.UTF_8),
+                            0, "kfp-ok1", "{\"n\":1}".getBytes(StandardCharsets.UTF_8), PayloadFormat.JSON, null, 7,
+                            "fp-ord", "Ex", "Ex", "err", "stack", FailureCategory.TRANSIENT_DOWNSTREAM, "retry",
+                            0, MessageStatus.NEW, null, Map.of(), now.plusSeconds(10)),
+                    new IngestedDltMessage(
+                            c2, "orders.dlt", 0, 2L, "orders", 0, 2L, "cg", "ok2".getBytes(StandardCharsets.UTF_8),
+                            1, "kfp-ok2", "{\"n\":2}".getBytes(StandardCharsets.UTF_8), PayloadFormat.JSON, null, 7,
+                            "fp-ord", "Ex", "Ex", "err", "stack", FailureCategory.TRANSIENT_DOWNSTREAM, "retry",
+                            0, MessageStatus.NEW, null, Map.of(), now.plusSeconds(11))));
+            assertThat(msgRepo.listDistinctTopics()).contains("payments.dlt", "orders.dlt");
+            assertThat(msgRepo.searchMessages(
+                            io.github.duhanguler.dltdeck.core.model.MessageSearchCriteria.basic(null, null, null),
+                            java.util.Set.of("orders.dlt"),
+                            null,
+                            10)
+                    .items())
+                    .hasSize(2)
+                    .allMatch(s -> "orders.dlt".equals(s.dltTopic()));
+
+            UUID canaryPlanId = UUID.randomUUID();
+            String canaryHash = new MakerCheckerPolicy()
+                    .computePlanSpecHash(
+                            "pg-canary", "fp-ord", "orders.dlt", "orders",
+                            ReplayOrderingMode.PRESERVE_KEY_ORDER, null, 20, 2, 2, null, null, 1, 15, 0);
+            planRepo.save(new ReplayPlan(
+                    canaryPlanId, "pg-canary", "fp-ord", "orders.dlt", "orders",
+                    ReplayOrderingMode.PRESERVE_KEY_ORDER, null, 20, 2, 2, canaryHash,
+                    ReplayPlanStatus.CANARY_RUNNING, true, "op", "approver", null,
+                    0, 0, 0, 0, 0, 0, now, now, null, 2, null, null, 1, 15, 0, null, 0, 1, false));
+            stripeStore.initializeStripes(canaryPlanId, 2);
+            assertThat(msgRepo.claimForReplayWithBudget(c1, canaryPlanId, "pod-a", now.plusSeconds(30), now)).isPresent();
+            assertThat(msgRepo.claimForReplayWithBudget(c2, canaryPlanId, "pod-a", now.plusSeconds(30), now)).isEmpty();
+            assertThat(planRepo.enterCanarySoaking(canaryPlanId, now.plusSeconds(15), 0)).isTrue();
+            assertThat(planRepo.promoteCanaryToRunningAndResetStripes(canaryPlanId, now.plusSeconds(20))).isTrue();
+            assertThat(msgRepo.claimForReplayWithBudget(c2, canaryPlanId, "pod-a", now.plusSeconds(40), now.plusSeconds(21)))
+                    .isPresent();
+
+            auditRepo.append(UUID.randomUUID(), "op", "OPERATOR", "BULK_DISCARD", "MESSAGE", "batch", null, "{}", now.plusSeconds(22), "orders.dlt");
+            assertThat(auditRepo.listRecentForTopics(java.util.Set.of("orders.dlt"), 10)).hasSize(1);
+            assertThat(msgRepo.bulkUpdateStatus(
+                            List.of(m3), java.util.Set.of(MessageStatus.INDETERMINATE), MessageStatus.DISCARDED, "resolved", now.plusSeconds(25)))
+                    .isEqualTo(1);
         }
     }
 }

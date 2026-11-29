@@ -1,6 +1,8 @@
 package io.github.duhanguler.dltdeck.core.context;
 
+import java.util.LinkedHashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import org.jspecify.annotations.Nullable;
 
@@ -8,13 +10,19 @@ import org.jspecify.annotations.Nullable;
  * Immutable security & audit actor propagated via Java 25 final {@link ScopedValue} (JEP 506).
  * Uses Java 25 Flexible Constructor Bodies (JEP 513) for eager validation prior to canonical assignment.
  */
-public record ActorContext(String actorId, ActorRole role, @Nullable String correlationId) {
+public record ActorContext(String actorId, ActorRole role, @Nullable String correlationId, Set<String> groups) {
+
+    public static final int MAX_GROUPS = 64;
 
     public static final ScopedValue<ActorContext> CURRENT = ScopedValue.newInstance();
 
-    public static final ActorContext SYSTEM_ACTOR = new ActorContext("system", ActorRole.SYSTEM, null);
+    public static final ActorContext SYSTEM_ACTOR = new ActorContext("system", ActorRole.SYSTEM, null, Set.of());
 
     public ActorContext(String actorId, ActorRole role, @Nullable String correlationId) {
+        this(actorId, role, correlationId, Set.of());
+    }
+
+    public ActorContext(String actorId, ActorRole role, @Nullable String correlationId, @Nullable Set<String> groups) {
         Objects.requireNonNull(actorId, "actorId must not be null");
         String trimmedActor = actorId.trim();
         if (trimmedActor.isEmpty() || trimmedActor.length() > 128) {
@@ -24,9 +32,32 @@ public record ActorContext(String actorId, ActorRole role, @Nullable String corr
         String normalizedCorrelation = correlationId == null || correlationId.isBlank()
                 ? null
                 : correlationId.trim();
+        Set<String> normalizedGroups;
+        if (groups == null || groups.isEmpty()) {
+            normalizedGroups = Set.of();
+        } else {
+            LinkedHashSet<String> copy = new LinkedHashSet<>();
+            for (String g : groups) {
+                if (g == null) {
+                    continue;
+                }
+                String trimmed = g.trim();
+                if (!trimmed.isEmpty()) {
+                    if (trimmed.length() > 128) {
+                        throw new IllegalArgumentException("group name must not exceed 128 characters");
+                    }
+                    copy.add(trimmed);
+                    if (copy.size() > MAX_GROUPS) {
+                        throw new IllegalArgumentException("ActorContext supports at most " + MAX_GROUPS + " groups");
+                    }
+                }
+            }
+            normalizedGroups = Set.copyOf(copy);
+        }
         this.actorId = trimmedActor;
         this.role = role;
         this.correlationId = normalizedCorrelation;
+        this.groups = normalizedGroups;
     }
 
     public static ActorContext current() {

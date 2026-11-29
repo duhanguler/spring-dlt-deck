@@ -52,7 +52,23 @@ public final class JdbcAuditLedgerRepository implements AuditLedgerRepository {
             @Nullable String merkleRoot,
             String detailsJson,
             Instant createdAt) {
+        return append(eventId, actor, actorRole, action, targetType, targetId, merkleRoot, detailsJson, createdAt, null);
+    }
+
+    @Override
+    public AuditEntry append(
+            UUID eventId,
+            String actor,
+            String actorRole,
+            String action,
+            String targetType,
+            String targetId,
+            @Nullable String merkleRoot,
+            String detailsJson,
+            Instant createdAt,
+            @Nullable String dltTopic) {
         Instant normalizedTime = AuditHashChain.normalizeTimestamp(createdAt);
+        String normalizedTopic = (dltTopic == null || dltTopic.isBlank()) ? null : dltTopic.trim();
         if (dialect == DltDeckDatabaseDialect.H2) {
             H2_SERIALIZE_LOCK.lock();
         }
@@ -84,10 +100,10 @@ public final class JdbcAuditLedgerRepository implements AuditLedgerRepository {
                         .sql("""
                                 INSERT INTO dlt_deck_audit_ledger (
                                     event_id, actor, actor_role, action, target_type, target_id,
-                                    merkle_root, details_json, prev_hash, entry_hash, created_at
+                                    merkle_root, details_json, prev_hash, entry_hash, created_at, dlt_topic
                                 ) VALUES (
                                     :eventId, :actor, :actorRole, :action, :targetType, :targetId,
-                                    :merkleRoot, :detailsJson, :prevHash, :entryHash, :createdAt
+                                    :merkleRoot, :detailsJson, :prevHash, :entryHash, :createdAt, :dltTopic
                                 )
                                 """)
                         .param("eventId", eventId)
@@ -101,6 +117,7 @@ public final class JdbcAuditLedgerRepository implements AuditLedgerRepository {
                         .param("prevHash", prevHash)
                         .param("entryHash", entryHash)
                         .param("createdAt", Timestamp.from(normalizedTime))
+                        .param("dltTopic", normalizedTopic)
                         .update();
 
                 return jdbcClient
@@ -124,6 +141,24 @@ public final class JdbcAuditLedgerRepository implements AuditLedgerRepository {
     public List<AuditEntry> listRecent(int limit) {
         return jdbcClient
                 .sql("SELECT * FROM dlt_deck_audit_ledger ORDER BY sequence_no DESC LIMIT :limit")
+                .param("limit", Math.clamp(limit, 1, 500))
+                .query(JdbcAuditLedgerRepository::mapEntry)
+                .list();
+    }
+
+    @Override
+    public List<AuditEntry> listRecentForTopics(java.util.Set<String> allowedTopics, int limit) {
+        if (allowedTopics.isEmpty()) {
+            return List.of();
+        }
+        return jdbcClient
+                .sql("""
+                        SELECT * FROM dlt_deck_audit_ledger
+                        WHERE dlt_topic IN (:topics)
+                        ORDER BY sequence_no DESC
+                        LIMIT :limit
+                        """)
+                .param("topics", List.copyOf(allowedTopics))
                 .param("limit", Math.clamp(limit, 1, 500))
                 .query(JdbcAuditLedgerRepository::mapEntry)
                 .list();
@@ -155,6 +190,7 @@ public final class JdbcAuditLedgerRepository implements AuditLedgerRepository {
                 rs.getString("details_json"),
                 rs.getString("prev_hash"),
                 rs.getString("entry_hash"),
-                JdbcDltMessageRepository.readInstant(rs, "created_at"));
+                JdbcDltMessageRepository.readInstant(rs, "created_at"),
+                rs.getString("dlt_topic"));
     }
 }

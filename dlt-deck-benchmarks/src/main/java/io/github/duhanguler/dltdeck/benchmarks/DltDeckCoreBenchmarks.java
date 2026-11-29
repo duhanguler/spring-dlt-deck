@@ -72,12 +72,12 @@ public class DltDeckCoreBenchmarks {
     }
 
     @Benchmark
-    public DefaultPayloadCodec.DecodedPayload sniffJsonPayload() {
+    public io.github.duhanguler.dltdeck.core.codec.PayloadCodec.DecodedPayload sniffJsonPayload() {
         return payloadCodec.decode(jsonBytes, Map.of(), false);
     }
 
     @Benchmark
-    public DefaultPayloadCodec.DecodedPayload sniffConfluentBinaryPayload() {
+    public io.github.duhanguler.dltdeck.core.codec.PayloadCodec.DecodedPayload sniffConfluentBinaryPayload() {
         return payloadCodec.decode(confluentBytes, Map.of(), false);
     }
 }
