@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/duhanguler/spring-dlt-deck/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/duhanguler/spring-dlt-deck/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
+  <a href="https://github.com/duhanguler/spring-dlt-deck/releases/tag/v0.3.0"><img src="https://img.shields.io/github/v/release/duhanguler/spring-dlt-deck?style=flat-square&color=18181b&label=Release" alt="Release v0.3.0" /></a>
   <img src="https://img.shields.io/badge/Java-25%20LTS-18181b?style=flat-square&logo=openjdk&logoColor=white" alt="Java 25 LTS" />
   <img src="https://img.shields.io/badge/Spring%20Boot-4.2.0-18181b?style=flat-square&logo=springboot&logoColor=white" alt="Spring Boot 4.2.0" />
   <img src="https://img.shields.io/badge/Apache%20Kafka-4.4.0%20KRaft-18181b?style=flat-square&logo=apachekafka&logoColor=white" alt="Apache Kafka 4.4.0" />
@@ -14,8 +15,8 @@
 </p>
 
 <h3 align="center">
-  Kafka UIs show you broken messages. <code>spring-dlt-deck</code> triages, redacts, dry-runs, four-eyes approves, and key-ordered replays them.<br />
-  <sub>Zero Node build · Zero external CDN · Two short TXs + Fencing Token · Strict Nonce CSP · Fail-Closed HITL MCP Server</sub>
+  Kafka UIs show you broken messages. <code>spring-dlt-deck</code> decodes, redacts, dry-runs, four-eyes approves, canary-soaks, and key-ordered replays them.<br />
+  <sub>OIDC/JWT + SQL-Pushdown Topic RBAC · Confluent &amp; Apicurio Schema Registry · Progressive Canary · Two Short TXs + Fencing Token · Cluster Alerting · Fail-Closed MCP</sub>
 </h3>
 
 ---
@@ -31,13 +32,13 @@
 <table>
   <tr>
     <td width="50%">
-      <strong>Four-Eyes Approval Queue (<code>/dlt-deck</code>)</strong><br />
-      <sub>Frozen <code>planSpecHash</code> TOCTOU lock, inline RFC 7396 merge patch diff chips, maker≠checker enforcement &amp; key-striped replay telemetry.</sub>
+      <strong>Four-Eyes Approval &amp; Progressive Canary Queue (<code>/dlt-deck</code>)</strong><br />
+      <sub>Frozen <code>planSpecHash</code> TOCTOU lock, progressive canary soak gates, RFC 7396 merge patch diff chips, maker≠checker enforcement &amp; key-striped replay telemetry.</sub>
       <img src="docs/assets/approvals-dark.png" alt="spring-dlt-deck Four-Eyes Maker-Checker Approval Queue" width="100%" />
     </td>
     <td width="50%">
-      <strong>Messages Grid &amp; Slide-Over Poison-Pill Inspector</strong><br />
-      <sub>Checksum-verified <code>PII REDACTED</code> preview, Confluent <code>#42</code> <code>NOT_PATCHABLE</code> guard, 3-Tier Dry-Run &amp; signed keyset pagination.</sub>
+      <strong>Messages Grid, Bulk Ops &amp; Schema-Aware Poison-Pill Inspector</strong><br />
+      <sub>Checksum-verified <code>PII REDACTED</code> preview, Confluent &amp; Apicurio Avro/Protobuf/JSON Schema decoding &amp; drift diagnostics, Merkle bulk discard/resolve &amp; 3-Tier Dry-Run.</sub>
       <img src="docs/assets/inspector-drawer-dark.png" alt="spring-dlt-deck Messages Grid and Slide-Over Poison-Pill Inspector Drawer" width="100%" />
     </td>
   </tr>
@@ -71,7 +72,7 @@ When a production Spring Kafka consumer hits a poison pill, schema drift, or dow
 
 ---
 
-## Architecture & Honest Replay State Machine
+## Architecture & Honest Replay State Machines
 
 ```mermaid
 flowchart TB
@@ -79,33 +80,65 @@ flowchart TB
         KL["@KafkaListener / @RetryableTopic\n(ErrorHandlingDeserializer)"] -->|"Retries exhausted / Poison pill"| DLT[("Kafka *.dlt Topics\n(Apache Kafka 4.4 KRaft)")]
     end
 
-    subgraph ControlPlane["spring-dlt-deck (Java 25 LTS + Spring Boot 4.2)"]
-        DLT -->|"KIP-848 Batch Poll (ByteArrayDeserializer)\nManual Post-DB Commit + Backpressure\nLive endOffsets - committedOffsets Lag"| ING["Batch Ingestion Engine\n(Stream Gatherers + JFR Events)"]
-        ING -->|"Hot Index + Deduplicated Fingerprint\n+ Cold Payload (GZIP / Blob SPI)"| DB[("PostgreSQL 17\ndlt_deck_* (JdbcClient)\nAdvisory-Locked Migrator")]
+    subgraph ControlPlane["spring-dlt-deck v0.3.0 (Java 25 LTS + Spring Boot 4.2)"]
+        DLT -->|"KIP-848 Batch Poll (ByteArrayDeserializer)\nManual Post-DB Commit + Backpressure\nConnect / Streams Headers"| ING["Self-Healing Batch Ingestion Engine\n(Stream Gatherers + Cluster Spike Detector)"]
+        ING -->|"Hot Index + Deduplicated Fingerprint\n+ Cold Payload (GZIP / Blob SPI)"| DB[("PostgreSQL 17\ndlt_deck_* (JdbcClient)\nAdvisory-Locked Migrator V001-V003")]
 
-        UI["Zero-Node Workbench /dlt-deck\n(Strict Nonce CSP + CSRF + SSE)"] --> SEC["Fail-Closed SecurityFilterChain\nScopedValue<ActorContext>\nVIEWER / OPERATOR / APPROVER"]
-        MCP["Optional dlt-deck-mcp\n(Read-Only + Tier-1 Dry-Run + Draft ONLY\nArchUnit-Blocked Approval)"] --> SEC
-        SEC --> API["Isolated WebMvc.fn Router + Private Jackson 3\nRFC 9457 ProblemDetail + Signed Keyset Cursors"]
+        UI["Zero-Node Workbench /dlt-deck\n(Strict Nonce CSP + CSRF + SSE)"] --> SEC["Fail-Closed SecurityFilterChain\nOIDC / JWT / BASIC / HYBRID\nScopedValue<ActorContext> + Topic RBAC"]
+        MCP["Optional dlt-deck-mcp\n(Locked mcp-agent + Topic Scope\nArchUnit-Blocked Approval/Bulk/Alerts)"] --> SEC
+        SEC --> API["Isolated WebMvc.fn Router + Private Jackson 3\nSQL-Pushdown Keyset Cursors + Merkle Bulk Ops"]
         API --> DB
-        API -->|"Tier 1 / 2 / 3"| DR["Honest 3-Tier Dry-Run\n(Validate / Host SPI / Canary)"]
+        SR[("Confluent / Apicurio v2-v3\nSchema Registry (Pure JDK HttpClient)")] -.->|"Avro / Protobuf / JSON Schema\nPII-Redacted Decode + Drift Gate"| API
+        API -->|"Tier 1 (Schema-Aware) / 2 / 3"| DR["Honest 3-Tier Dry-Run\n(Validate / Host SPI / Canary)"]
         API -->|"Frozen plan_spec_hash\nMaker != Checker"| MC["Four-Eyes Approval Engine"]
-        MC -->|"Deterministic Stripe Leases\ndlt_deck_plan_stripes"| REP["Key-Striped Virtual-Thread Replay\nTX1 Lease -> Kafka I/O -> TX2 Fenced Commit\nHoL Barrier + Blast-Radius Guard + Redis Lua"]
+        MC -->|"Deterministic Stripe Leases\nCanary -> Soak -> Atomic Promote"| REP["Key-Striped Virtual-Thread Replay\nTX1 Lease -> Kafka I/O -> TX2 Fenced Commit\nHoL Barrier + Blast-Radius Guard + Redis Lua"]
         REP -->|"Sanitized Headers + Idempotency Key"| SRC[("Validated Original / Canary Topics")]
         REP -->|"Control Events + Batch Merkle Roots"| AUD[("SHA-256 Audit Ledger")]
+        ING & REP -->|"Cluster-Deduplicated & PII-Redacted"| ALT["Async Incident Alerting\n(HMAC Webhook / Slack / PagerDuty / Teams)"]
     end
 ```
+
+### Message Lifecycle
 
 ```mermaid
 stateDiagram-v2
     [*] --> NEW: Batch Ingest (DB Commit -> Manual Offset Commit)
     NEW --> QUARANTINED: replayHops >= maxReplayHops
-    NEW --> DISCARDED: Operator Discard (Audited)
+    NEW --> DISCARDED: Single / Merkle Bulk Discard (Audited)
     NEW --> CLAIMED: Short TX1 (Stripe Lease + fencing_token++)
     CLAIMED --> PUBLISHED: Kafka ACK -> Short TX2 (fencing_token match)
     CLAIMED --> FAILED_PUBLISH: Broker/Serialization Error (Safe to Retry)
-    CLAIMED --> INDETERMINATE: Pod Crash / Lease Expired After Unknown Publish
-    PUBLISHED --> RE_DLT_DETECTED: Correlated Re-Ingestion (Feeds Blast-Radius Guard)
+    CLAIMED --> INDETERMINATE: Pod Crash / Ambiguous Timeout After Unknown Publish
+    INDETERMINATE --> NEW: Approver Single / Bulk Resolve
+    INDETERMINATE --> PUBLISHED: Approver Verified Published
+    INDETERMINATE --> DISCARDED: Approver Verified Discarded
+    PUBLISHED --> RE_DLT_DETECTED: Correlated Re-Ingestion (Feeds Blast-Radius / Canary Gate)
     NEW --> BLOCKED_BY_PRIOR_KEY_FAILURE: Prior Event for Same Key Failed/Indeterminate
+```
+
+### Progressive Canary Replay Plan Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING_APPROVAL: Draft Plan (Frozen planSpecHash)
+    PENDING_APPROVAL --> APPROVED: Four-Eyes Approval (Maker != Checker)
+    PENDING_APPROVAL --> REJECTED: Approver Rejects
+    APPROVED --> CANARY_RUNNING: canaryCount > 0 (Atomic Canary Budget)
+    APPROVED --> RUNNING: canaryCount == 0 (Full Replay)
+    CANARY_RUNNING --> CANARY_SOAKING: Canary Published Cleanly (Wait canarySoakSeconds)
+    CANARY_RUNNING --> PAUSED_BLAST_RADIUS: Zero-Tolerance Canary Failure / Re-DLT
+    CANARY_SOAKING --> RUNNING: Single-TX Atomic Promote + Stripe Reset
+    CANARY_SOAKING --> PAUSED_BLAST_RADIUS: Re-DLT During Soak Window
+    RUNNING --> PAUSED: Operator Pause
+    RUNNING --> PAUSED_BLAST_RADIUS: Cluster Blast-Radius Threshold Exceeded
+    PAUSED --> RUNNING: Resume
+    PAUSED_BLAST_RADIUS --> CANARY_RUNNING: Approver Resume (skipCanary=false default)
+    PAUSED_BLAST_RADIUS --> RUNNING: Approver Resume (skipCanary=true)
+    RUNNING --> COMPLETED: All Eligible Records Processed
+    CANARY_RUNNING --> CANCELLED: Cancel
+    CANARY_SOAKING --> CANCELLED: Cancel
+    PAUSED --> CANCELLED: Cancel
+    PAUSED_BLAST_RADIUS --> CANCELLED: Cancel
 ```
 
 ---
@@ -206,7 +239,7 @@ dlt:
       cursor-hmac-secret: "${DLT_DECK_CURSOR_SECRET}"
     security:
       oidc:
-        groups-claim: "groups"                # Supports nested dot-paths (e.g. Keycloak realm_access.roles)
+        groups-claims: ["groups", "roles", "realm_access.roles"]  # Supports nested dot-paths (Keycloak, Okta, Entra ID)
       topic-rbac:
         enabled: false                        # Opt-in SQL-pushdown fail-closed topic-scoped RBAC
     schema-registry:
@@ -248,6 +281,124 @@ public class PaymentDryRunHandler implements DltDryRunHandler {
         return new HandlerResult(true, "Payment payload valid", List.of());
     }
 }
+```
+
+---
+
+## Enterprise Capabilities (`v0.3.0`)
+
+### 1. OIDC / JWT SSO & SQL-Pushdown Fail-Closed Topic-Scoped RBAC
+
+Enable enterprise identity (Keycloak, Okta, Auth0, Microsoft Entra ID) and multi-team tenant isolation with zero empty pages or cursor oracle leaks — allowed `dlt_topic IN (...)` clauses are pushed directly into PostgreSQL/H2 keyset pagination, while `overview`, CSV export, audit queries, SSE (`event: refresh`), and MCP (`dlt.deck.mcp.allowed-topics` / `groups`) all enforce strict per-tenant isolation:
+
+```yaml
+dlt:
+  deck:
+    standalone:
+      auth:
+        mode: HYBRID                          # BASIC | OIDC | JWT | HYBRID (Bearer-only CSRF bypass; Basic/cookie keep CSRF)
+    security:
+      oidc:
+        username-claims: ["preferred_username", "email", "sub"]
+        groups-claims: ["groups", "realm_access.roles", "cognito:groups"]
+        approver-groups: ["dlt-approvers", "sre-leads"]
+        operator-groups: ["dlt-operators"]
+        viewer-groups: ["dlt-viewers"]
+      topic-rbac:
+        enabled: true                         # Fail-closed when enabled: unmatched topics are denied
+        bypass-groups: ["platform-admins"]
+        rules:
+          - name: orders-team
+            topic-pattern: "^orders\\..*\\.dlt$"
+            target-topic-pattern: "^orders\\..*$"
+            allowed-groups: ["team-orders"]
+            permissions: ["READ", "OPERATE", "APPROVE", "REPLAY_TARGET"]
+          - name: payments-auditors
+            topic-pattern: "^payments\\..*\\.dlt$"
+            allowed-groups: ["team-payments"]
+            permissions: ["READ", "UNMASK_PII"]
+```
+
+### 2. Zero-Bloat Schema Registry (`Confluent` & `Apicurio v2/v3`)
+
+Add `io.github.duhanguler:dlt-deck-schema-registry` to decode Avro, Protobuf (zero-`protoc` pure-Java `.proto` AST + Google WKT), and JSON Schema poison pills with **mandatory `PiiRedactor` on decoded JSON**, authentic Avro `SchemaCompatibility` breaking-drift detection, and automatic **Tier-1 Dry-Run rejection on breaking drift** — with **zero `io.confluent.*` SDK or Jackson 2 dependencies**:
+
+```yaml
+dlt:
+  deck:
+    schema-registry:
+      enabled: true
+      type: CONFLUENT                         # CONFLUENT | APICURIO (v2/v3)
+      urls: ["https://schema-registry.internal:8081"]
+      wire-id-handler: LEGACY_4BYTE           # LEGACY_4BYTE (Confluent 5B) | APICURIO_8BYTE (9B / headers)
+      username: "${SCHEMA_REGISTRY_USER}"
+      password: "${SCHEMA_REGISTRY_PASSWORD}"
+      cache-ttl: 10m
+      negative-cache-ttl: 30s
+```
+
+### 3. Progressive Canary Replay & Merkle-Audited Bulk Operations
+
+Draft a replay plan with an automated canary batch and soak window — any single failure, `INDETERMINATE`, or correlated re-DLT during `CANARY_RUNNING` or `CANARY_SOAKING` trips the plan immediately to `PAUSED_BLAST_RADIUS`; clean soak expiry atomically promotes the plan to `RUNNING` and resets stripe leases in a single database transaction:
+
+```bash
+# Draft a progressive canary replay plan (test 10 messages, soak 120s, zero failure tolerance)
+curl -X POST http://localhost:8080/dlt-deck/api/plans \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{
+    "name": "orders-v2-canary-recovery",
+    "dltTopicFilter": "orders.events.dlt",
+    "targetTopic": "orders.events",
+    "orderingMode": "STRICT_PER_KEY",
+    "maxRecords": 5000,
+    "canaryCount": 10,
+    "canarySoakSeconds": 120,
+    "canaryMaxFailures": 0
+  }'
+
+# Merkle-audited bulk discard (OPERATOR/APPROVER, <= 500 per request)
+curl -X POST http://localhost:8080/dlt-deck/api/messages/bulk-discard \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"dltTopic": "orders.events.dlt", "fingerprint": "<sha256>", "limit": 200, "reason": "Duplicate test traffic"}'
+
+# Merkle-audited bulk INDETERMINATE resolution (APPROVER only)
+curl -X POST http://localhost:8080/dlt-deck/api/messages/bulk-resolve \
+  -H "Authorization: Bearer $APPROVER_TOKEN" -H "Content-Type: application/json" \
+  -d '{"messageIds": ["<uuid-1>", "<uuid-2>"], "targetStatus": "NEW", "justification": "Verified absent on broker"}'
+```
+
+### 4. PII-Redacted, Cluster-Deduplicated Incident Alerting
+
+Emit cluster-deduplicated notifications (`IdempotencyKeyStore` time-bucket keys across all pods) for `CLUSTER_SPIKE`, `BLAST_RADIUS_TRIPPED`, `PLAN_CANARY_FAILED`, `PLAN_CANARY_PROMOTED`, `INDETERMINATE_DETECTED`, and `INGESTION_DEGRADED` — with mandatory `PiiRedactor` sanitization and an `APPROVER`-only `POST /dlt-deck/api/alerts/test` direct probe:
+
+```yaml
+dlt:
+  deck:
+    alerts:
+      enabled: true
+      dedup-cooldown: 5m
+      cluster-spike-threshold: 50
+      external-base-url: "https://dlt-deck.internal"
+      channels:
+        - name: oncall-webhook
+          type: WEBHOOK                       # Sends X-Dlt-Deck-Signature: sha256=<hmac>
+          url: "https://alerts.internal/dlt-deck"
+          secret: "${ALERT_WEBHOOK_HMAC_SECRET}"
+          min-severity: WARN
+          topic-patterns: ["^orders\\..*$"]
+        - name: sre-slack
+          type: SLACK                         # Slack Block Kit
+          url: "${SLACK_WEBHOOK_URL}"
+          min-severity: WARN
+        - name: critical-pagerduty
+          type: PAGERDUTY                     # PagerDuty Events API v2
+          url: "https://events.pagerduty.com/v2/enqueue"
+          routing-key: "${PAGERDUTY_ROUTING_KEY}"
+          min-severity: CRITICAL
+        - name: ops-teams
+          type: TEAMS                         # Microsoft Teams Adaptive Card
+          url: "${TEAMS_WEBHOOK_URL}"
+          min-severity: WARN
 ```
 
 ---
@@ -310,6 +461,6 @@ Measured directly on **OpenJDK 25.0.5.1 (Ubuntu 24.04 x86_64)** with **JMH 1.37*
 
 ## Security & Contributing
 
-- **Security:** See [SECURITY.md](SECURITY.md) for responsible disclosure and built-in controls (Strict Nonce CSP, CSRF, `Cache-Control: no-store`, TOCTOU `planSpecHash`, JEP 290 `ObjectInputFilter`, HMAC keyset cursors, CSV formula neutralization).
+- **Security:** See [SECURITY.md](SECURITY.md) for responsible disclosure and built-in controls (OIDC/JWT SSO, SQL-pushdown fail-closed Topic RBAC, Strict Nonce CSP, Bearer-only CSRF bypass, `Cache-Control: no-store`, TOCTOU `planSpecHash`, SSRF-pinned Schema Registry client, JEP 290 `ObjectInputFilter`, HMAC keyset cursors, PII-redacted HMAC-SHA256 alerting, CSV formula neutralization).
 - **Contributing:** PRs and architectural discussions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License:** Licensed under the [Apache License, Version 2.0](LICENSE).
