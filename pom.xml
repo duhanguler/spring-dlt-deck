@@ -71,7 +71,7 @@
         <jmh.version>1.37</jmh.version>
         <testcontainers.version>2.0.5</testcontainers.version>
         <avro.version>1.12.0</avro.version>
-        <protobuf.version>4.29.3</protobuf.version>
+        <protobuf.version>4.36.2</protobuf.version>
 
         <spotless-maven-plugin.version>3.12.0</spotless-maven-plugin.version>
         <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
