@@ -179,7 +179,7 @@
                         <path>
                             <groupId>org.springframework.boot</groupId>
                             <artifactId>spring-boot-configuration-processor</artifactId>
-                            <version>4.2.0</version>
+                            <version>4.2.1</version>
                         </path>
                     </annotationProcessorPaths>
                 </configuration>
